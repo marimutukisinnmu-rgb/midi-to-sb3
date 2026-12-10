@@ -1,5 +1,4 @@
 import json
-import math
 import os
 import struct
 import tempfile
@@ -153,6 +152,24 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertEqual(result["polyphony_limit"], 30)
         self.assertEqual(result["removed_notes"], 1)
         self.assertTrue(any("simultaneous sounds" in w for w in result["warnings"]))
+
+
+    def test_worker_variables_are_not_cloud_variables(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
+            MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "local_variables.sb3")
+            build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        worker_variables = project["targets"][1]["variables"]
+        self.assertTrue(worker_variables)
+        for variable_data in worker_variables.values():
+            self.assertEqual(len(variable_data), 2)
 
     def test_note_duration_is_capped_at_scratch_maximum(self):
         midi = make_midi([[
