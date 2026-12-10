@@ -51,6 +51,7 @@ class MidiParserTests(unittest.TestCase):
             b"\x00\xB0\x78\x00",       # CC120 all sound off
             b"\x00\xB0\x79\x00",       # CC121 reset all controllers
             b"\x00\xB0\x7B\x00",       # CC123 all notes off
+            b"\x00\xB0\x7F\x00",       # CC127 poly mode on (+ all notes off)
             b"\x00\x90\x3C\x64",       # Note On
             encode_vlq(96) + b"\x80\x3C\x00",
             b"\x00\xB0\x40\x00",       # CC64 sustain off
@@ -74,8 +75,8 @@ class MidiParserTests(unittest.TestCase):
         self.assertEqual(
             event_types,
             ["volume", "expression", "sustain", "channel_mode",
-             "channel_mode", "channel_mode", "note_on", "note_off",
-             "sustain"],
+             "channel_mode", "channel_mode", "channel_mode", "note_on",
+             "note_off", "sustain"],
         )
         self.assertEqual(midi.tracks[0].events[0].value, 64)
         self.assertEqual(midi.tracks[0].events[1].value, 32)
@@ -158,11 +159,14 @@ class MidiBuilderTests(unittest.TestCase):
             MIDIEvent(30, "channel_mode", channel=0, controller=121, value=0),
             MIDIEvent(40, "note_on", channel=0, note=62, velocity=100),
             MIDIEvent(50, "note_off", channel=0, note=62, velocity=0),
+            MIDIEvent(40, "note_on", channel=1, note=64, velocity=100),
+            MIDIEvent(50, "channel_mode", channel=1, controller=127, value=0),
+            MIDIEvent(60, "note_off", channel=1, note=64, velocity=0),
         ]], midi_format=0)
 
         notes = _midi_notes(midi)
         ends = {note.pitch: note.end for note in notes}
-        self.assertEqual(ends, {60: 30, 62: 50})
+        self.assertEqual(ends, {60: 30, 62: 50, 64: 50})
 
     def test_trim_priority_uses_controller_adjusted_loudness(self):
         from sb3_builder import Note, _trim_polyphony
