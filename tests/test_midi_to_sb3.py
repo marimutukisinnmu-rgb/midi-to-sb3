@@ -48,6 +48,9 @@ class MidiParserTests(unittest.TestCase):
             b"\x00\xB0\x07\x40",       # CC7 = 64
             b"\x00\xB0\x0B\x20",       # CC11 = 32
             b"\x00\xB0\x40\x7F",       # CC64 sustain on
+            b"\x00\xB0\x78\x00",       # CC120 all sound off
+            b"\x00\xB0\x79\x00",       # CC121 reset all controllers
+            b"\x00\xB0\x7B\x00",       # CC123 all notes off
             b"\x00\x90\x3C\x64",       # Note On
             encode_vlq(96) + b"\x80\x3C\x00",
             b"\x00\xB0\x40\x00",       # CC64 sustain off
@@ -70,8 +73,9 @@ class MidiParserTests(unittest.TestCase):
         event_types = [event.type for event in midi.tracks[0].events]
         self.assertEqual(
             event_types,
-            ["volume", "expression", "sustain", "note_on",
-             "note_off", "sustain"],
+            ["volume", "expression", "sustain", "channel_mode",
+             "channel_mode", "channel_mode", "note_on", "note_off",
+             "sustain"],
         )
         self.assertEqual(midi.tracks[0].events[0].value, 64)
         self.assertEqual(midi.tracks[0].events[1].value, 32)
@@ -130,6 +134,54 @@ class MidiBuilderTests(unittest.TestCase):
         volume_values = project["targets"][0]["lists"]["list_Volume"][1]
         self.assertEqual(result["notes"], 1)
         self.assertAlmostEqual(volume_values[0], 64 * 100 / 127, places=2)
+
+
+    def test_cc120_stops_active_and_sustained_notes(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
+            MIDIEvent(0, "note_on", channel=0, note=64, velocity=100),
+            MIDIEvent(10, "sustain", channel=0, controller=64, value=127),
+            MIDIEvent(20, "note_off", channel=0, note=64, velocity=0),
+            MIDIEvent(30, "channel_mode", channel=0, controller=120, value=0),
+            MIDIEvent(40, "note_off", channel=0, note=60, velocity=0),
+        ]], midi_format=0)
+
+        notes = _midi_notes(midi)
+        ends = {note.pitch: note.end for note in notes}
+        self.assertEqual(ends, {60: 30, 64: 30})
+
+    def test_cc123_respects_sustain_and_cc121_resets_it(self):
+        midi = make_midi([[
+            MIDIEvent(0, "sustain", channel=0, controller=64, value=127),
+            MIDIEvent(10, "note_on", channel=0, note=60, velocity=100),
+            MIDIEvent(20, "channel_mode", channel=0, controller=123, value=0),
+            MIDIEvent(30, "channel_mode", channel=0, controller=121, value=0),
+            MIDIEvent(40, "note_on", channel=0, note=62, velocity=100),
+            MIDIEvent(50, "note_off", channel=0, note=62, velocity=0),
+        ]], midi_format=0)
+
+        notes = _midi_notes(midi)
+        ends = {note.pitch: note.end for note in notes}
+        self.assertEqual(ends, {60: 30, 62: 50})
+
+    def test_trim_priority_uses_controller_adjusted_loudness(self):
+        from sb3_builder import Note, _trim_polyphony
+
+        notes = [
+            Note(0, 96, 60, 100, 0, 1, 127, 127),
+            Note(0, 96, 61, 100, 0, 1, 10, 127),
+            Note(0, 96, 62, 100, 0, 1, 127, 127),
+        ]
+        kept, removed = _trim_polyphony(
+            notes,
+            sound_limit=3,
+            ticks_per_beat=96,
+            tick_to_seconds=lambda tick: tick / 192,
+            polyphony_limit=2,
+        )
+
+        self.assertEqual(removed, 1)
+        self.assertEqual({note.pitch for note in kept}, {60, 62})
 
     def test_scratch_concurrency_limit_is_enforced(self):
         events = []
