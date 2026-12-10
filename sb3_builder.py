@@ -33,6 +33,8 @@ class SB3BuildError(Exception):
 SCRATCH_MAX_CLONES = 300
 NPS_WINDOW_SECONDS = 0.5
 MUSIC_CONCURRENCY_LIMIT = 30
+DEFAULT_CHANNEL_VOLUME = 100
+DEFAULT_EXPRESSION = 127
 MIN_MUSIC_TEMPO = 20.0
 MAX_MUSIC_TEMPO = 500.0
 DEFAULT_MIDI_TEMPO = 500000
@@ -48,8 +50,8 @@ class Note:
     velocity: int
     channel: int
     instrument: int
-    volume: int = 127
-    expression: int = 127
+    volume: int = DEFAULT_CHANNEL_VOLUME
+    expression: int = DEFAULT_EXPRESSION
 
 
 def _event_value(event, name, default=None):
@@ -78,8 +80,8 @@ def _notes_from_events(ordered_events):
     active = defaultdict(deque)
     sustained = defaultdict(deque)
     programs = defaultdict(int)
-    volumes = defaultdict(lambda: 127)
-    expressions = defaultdict(lambda: 127)
+    volumes = defaultdict(lambda: DEFAULT_CHANNEL_VOLUME)
+    expressions = defaultdict(lambda: DEFAULT_EXPRESSION)
     sustain_on = defaultdict(bool)
     notes = []
     last_tick = 0
@@ -155,8 +157,8 @@ def _notes_from_events(ordered_events):
             elif controller == 121:  # Reset All Controllers
                 release_sustained(channel, tick)
                 sustain_on[channel] = False
-                volumes[channel] = 127
-                expressions[channel] = 127
+                # RP-015 resets expression and pedals, but does not reset CC7.
+                expressions[channel] = DEFAULT_EXPRESSION
 
         elif event_type == "note_on":
             pitch = int(_event_value(event, "note", 0))
@@ -316,7 +318,7 @@ def _note_priority(note, ticks_per_beat):
     duration_beats = max(0.0, (note.end - note.start) / ticks_per_beat)
     # Prefer keeping notes that will actually sound louder after CC7/CC11.
     effective_level = (
-        int(note.velocity) * int(note.volume) * int(note.expression)
+        int(note.velocity) * int(note.volume) ** 2 * int(note.expression) ** 2
     )
     # Duration breaks equal-loudness ties in favor of sustained parts.
     return (effective_level, min(duration_beats, 8.0))
@@ -989,8 +991,11 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
 
         # Scratch Music has no MIDI velocity input. Approximate velocity
         # together with CC7 and CC11 using the sprite's 0-100% volume.
+        # The MIDI-CI default mapping uses square-law CC7/CC11 response.
+        # Velocity stays linear because Scratch exposes no MIDI velocity input.
         effective_volume = round(
-            note.velocity * note.volume * note.expression * 100 / (127 ** 3),
+            note.velocity * (note.volume ** 2) * (note.expression ** 2)
+            * 100 / (127 ** 5),
             2,
         )
         rows.append((
