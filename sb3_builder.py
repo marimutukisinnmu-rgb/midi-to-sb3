@@ -74,7 +74,7 @@ def _ordered_track_events(track_index, track):
 
 
 def _notes_from_events(ordered_events):
-    """Pair note events while applying channel state across the merged MIDI stream."""
+    """Pair note events while sharing controller state across MIDI tracks."""
     active = defaultdict(deque)
     sustained = defaultdict(deque)
     programs = defaultdict(int)
@@ -83,6 +83,28 @@ def _notes_from_events(ordered_events):
     sustain_on = defaultdict(bool)
     notes = []
     last_tick = 0
+
+    def close_note(channel, pitch, note_data, end_tick):
+        start, velocity, program, volume, expression = note_data
+        if end_tick <= start:
+            return
+        notes.append(Note(
+            start=start,
+            end=end_tick,
+            pitch=max(0, min(130, pitch)),
+            velocity=velocity,
+            channel=channel,
+            instrument=program + 1,
+            volume=volume,
+            expression=expression,
+        ))
+
+    def release_sustained(channel, end_tick):
+        for (note_channel, pitch), queue in sustained.items():
+            if note_channel != channel:
+                continue
+            while queue:
+                close_note(channel, pitch, queue.popleft(), end_tick)
 
     for tick, _, _, event in ordered_events:
         last_tick = max(last_tick, tick)
@@ -106,24 +128,35 @@ def _notes_from_events(ordered_events):
         elif event_type == "sustain":
             pedal_down = int(_event_value(event, "value", 0)) >= 64
             if sustain_on[channel] and not pedal_down:
-                for pitch, note_queue in sustained.items():
-                    if pitch[0] != channel:
-                        continue
-                    while note_queue:
-                        note_data = note_queue.popleft()
-                        start, velocity, program, volume, expression = note_data
-                        if tick > start:
-                            notes.append(Note(
-                                start=start,
-                                end=tick,
-                                pitch=max(0, min(130, pitch[1])),
-                                velocity=velocity,
-                                channel=channel,
-                                instrument=program + 1,
-                                volume=volume,
-                                expression=expression,
-                            ))
+                release_sustained(channel, tick)
             sustain_on[channel] = pedal_down
+
+        elif event_type == "channel_mode":
+            controller = int(_event_value(event, "controller", 0))
+
+            if controller == 120:  # All Sound Off
+                for (note_channel, pitch), queue in active.items():
+                    if note_channel == channel:
+                        while queue:
+                            close_note(channel, pitch, queue.popleft(), tick)
+                release_sustained(channel, tick)
+
+            elif controller == 123:  # All Notes Off
+                for (note_channel, pitch), queue in active.items():
+                    if note_channel != channel:
+                        continue
+                    while queue:
+                        note_data = queue.popleft()
+                        if sustain_on[channel]:
+                            sustained[(channel, pitch)].append(note_data)
+                        else:
+                            close_note(channel, pitch, note_data, tick)
+
+            elif controller == 121:  # Reset All Controllers
+                release_sustained(channel, tick)
+                sustain_on[channel] = False
+                volumes[channel] = 127
+                expressions[channel] = 127
 
         elif event_type == "note_on":
             pitch = int(_event_value(event, "note", 0))
@@ -141,53 +174,19 @@ def _notes_from_events(ordered_events):
                 if sustain_on[channel]:
                     sustained[(channel, pitch)].append(note_data)
                 else:
-                    start, velocity, program, volume, expression = note_data
-                    if tick > start:
-                        notes.append(Note(
-                            start=start,
-                            end=tick,
-                            pitch=max(0, min(130, pitch)),
-                            velocity=velocity,
-                            channel=channel,
-                            instrument=program + 1,
-                            volume=volume,
-                            expression=expression,
-                        ))
+                    close_note(channel, pitch, note_data, tick)
 
-    # Close notes which never received a Note Off, including notes held by
-    # a sustain pedal which was never released before the end of the stream.
+    # Close notes which never received Note Off, including notes still held
+    # by the sustain pedal when the track data ends.
     for (channel, pitch), queue in active.items():
         while queue:
-            start, velocity, program, volume, expression = queue.popleft()
-            if last_tick > start:
-                notes.append(Note(
-                    start=start,
-                    end=last_tick,
-                    pitch=max(0, min(130, pitch)),
-                    velocity=velocity,
-                    channel=channel,
-                    instrument=program + 1,
-                    volume=volume,
-                    expression=expression,
-                ))
+            close_note(channel, pitch, queue.popleft(), last_tick)
 
     for (channel, pitch), queue in sustained.items():
         while queue:
-            start, velocity, program, volume, expression = queue.popleft()
-            if last_tick > start:
-                notes.append(Note(
-                    start=start,
-                    end=last_tick,
-                    pitch=max(0, min(130, pitch)),
-                    velocity=velocity,
-                    channel=channel,
-                    instrument=program + 1,
-                    volume=volume,
-                    expression=expression,
-                ))
+            close_note(channel, pitch, queue.popleft(), last_tick)
 
     return notes
-
 
 def _track_notes(track):
     """Pair note events in one track (kept as a compatibility helper)."""
@@ -315,8 +314,12 @@ def _max_notes_in_window(notes, tick_to_seconds, window_seconds=0.5):
 def _note_priority(note, ticks_per_beat):
     """Higher values are more likely to remain in the mix."""
     duration_beats = max(0.0, (note.end - note.start) / ticks_per_beat)
-    # Velocity is the main signal; duration breaks ties in favor of sustained parts.
-    return (int(note.velocity) * 1000) + min(duration_beats, 8.0)
+    # Prefer keeping notes that will actually sound louder after CC7/CC11.
+    effective_level = (
+        int(note.velocity) * int(note.volume) * int(note.expression)
+    )
+    # Duration breaks equal-loudness ties in favor of sustained parts.
+    return (effective_level, min(duration_beats, 8.0))
 
 
 def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
