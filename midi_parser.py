@@ -156,7 +156,7 @@ def parse_track(path, offset, length):
                                   program=data1)
                     )
                 elif event_type == 0xB0 and data1 in (
-                    7, 11, 64, 120, 121, 123
+                    7, 11, 64, 120, 121, 123, 124, 125, 126, 127
                 ):
                     controller_type = {
                         7: "volume",
@@ -165,6 +165,10 @@ def parse_track(path, offset, length):
                         120: "channel_mode",
                         121: "channel_mode",
                         123: "channel_mode",
+                        124: "channel_mode",
+                        125: "channel_mode",
+                        126: "channel_mode",
+                        127: "channel_mode",
                     }[data1]
                     track.events.append(
                         MIDIEvent(tick, controller_type, channel=channel,
