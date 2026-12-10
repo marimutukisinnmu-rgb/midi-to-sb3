@@ -141,7 +141,7 @@ def _notes_from_events(ordered_events):
                             close_note(channel, pitch, queue.popleft(), tick)
                 release_sustained(channel, tick)
 
-            elif controller == 123:  # All Notes Off
+            elif controller in (123, 124, 125, 126, 127):  # All Notes Off / mode switch
                 for (note_channel, pitch), queue in active.items():
                     if note_channel != channel:
                         continue
