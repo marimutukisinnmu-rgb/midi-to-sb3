@@ -1,0 +1,176 @@
+import json
+import math
+import os
+import struct
+import tempfile
+import unittest
+import zipfile
+
+from midi_parser import MIDIEvent, MIDIFile, MIDITrack, parse_midi
+from sb3_builder import (
+    MUSIC_CONCURRENCY_LIMIT,
+    build_sb3,
+    _midi_notes,
+)
+
+
+def make_midi(events_by_track, ticks_per_beat=96, midi_format=1):
+    tracks = [MIDITrack(events=list(events)) for events in events_by_track]
+    return MIDIFile(
+        format=midi_format,
+        ticks_per_beat=ticks_per_beat,
+        tracks=tracks,
+    )
+
+
+def encode_vlq(value):
+    value = int(value)
+    buffer = value & 0x7F
+    result = bytearray()
+    while True:
+        value >>= 7
+        if value:
+            buffer <<= 8
+            buffer |= ((value & 0x7F) | 0x80)
+        else:
+            break
+    while True:
+        result.append(buffer & 0xFF)
+        if buffer & 0x80:
+            buffer >>= 8
+        else:
+            break
+    return bytes(result)
+
+
+class MidiParserTests(unittest.TestCase):
+    def test_cc7_cc11_and_cc64_are_parsed(self):
+        track_data = b"".join([
+            b"\x00\xB0\x07\x40",       # CC7 = 64
+            b"\x00\xB0\x0B\x20",       # CC11 = 32
+            b"\x00\xB0\x40\x7F",       # CC64 sustain on
+            b"\x00\x90\x3C\x64",       # Note On
+            encode_vlq(96) + b"\x80\x3C\x00",
+            b"\x00\xB0\x40\x00",       # CC64 sustain off
+            b"\x00\xFF\x2F\x00",       # End of Track
+        ])
+        midi_bytes = (
+            b"MThd"
+            + struct.pack(">IHHH", 6, 0, 1, 96)
+            + b"MTrk"
+            + struct.pack(">I", len(track_data))
+            + track_data
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "controllers.mid")
+            with open(path, "wb") as midi_file:
+                midi_file.write(midi_bytes)
+            midi = parse_midi(path, skip_polyphony_check=True)
+
+        event_types = [event.type for event in midi.tracks[0].events]
+        self.assertEqual(
+            event_types,
+            ["volume", "expression", "sustain", "note_on",
+             "note_off", "sustain"],
+        )
+        self.assertEqual(midi.tracks[0].events[0].value, 64)
+        self.assertEqual(midi.tracks[0].events[1].value, 32)
+
+
+class MidiBuilderTests(unittest.TestCase):
+    def test_channel_state_and_sustain_are_shared_across_tracks(self):
+        control_track = [
+            MIDIEvent(0, "program_change", channel=0, program=7),
+            MIDIEvent(0, "volume", channel=0, value=64),
+            MIDIEvent(0, "expression", channel=0, value=32),
+            MIDIEvent(0, "sustain", channel=0, value=127),
+        ]
+        note_track = [
+            MIDIEvent(10, "note_on", channel=0, note=60, velocity=64),
+            MIDIEvent(20, "note_off", channel=0, note=60, velocity=0),
+            MIDIEvent(30, "sustain", channel=0, value=0),
+        ]
+        midi = make_midi([control_track, note_track])
+
+        notes = _midi_notes(midi)
+
+        self.assertEqual(len(notes), 1)
+        note = notes[0]
+        self.assertEqual((note.start, note.end), (10, 30))
+        self.assertEqual(note.instrument, 8)  # 0-based GM program + 1
+        self.assertEqual(note.volume, 64)
+        self.assertEqual(note.expression, 32)
+        self.assertEqual(note.velocity, 64)
+
+    def test_note_off_can_be_in_a_different_track(self):
+        midi = make_midi([
+            [MIDIEvent(10, "note_on", channel=2, note=67, velocity=100)],
+            [MIDIEvent(25, "note_off", channel=2, note=67, velocity=0)],
+        ])
+
+        notes = _midi_notes(midi)
+
+        self.assertEqual(len(notes), 1)
+        self.assertEqual((notes[0].start, notes[0].end), (10, 25))
+
+    def test_velocity_and_controllers_become_note_volume(self):
+        midi = make_midi([[
+            MIDIEvent(0, "volume", channel=0, value=127),
+            MIDIEvent(0, "expression", channel=0, value=127),
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=64),
+            MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "velocity.sb3")
+            result = build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        volume_values = project["targets"][0]["lists"]["list_Volume"][1]
+        self.assertEqual(result["notes"], 1)
+        self.assertAlmostEqual(volume_values[0], 64 * 100 / 127, places=2)
+
+    def test_scratch_concurrency_limit_is_enforced(self):
+        events = []
+        for pitch in range(31):
+            events.append(MIDIEvent(
+                0, "note_on", channel=0, note=36 + pitch, velocity=pitch + 1
+            ))
+        for pitch in range(31):
+            events.append(MIDIEvent(
+                96, "note_off", channel=0, note=36 + pitch, velocity=0
+            ))
+        midi = make_midi([events], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "polyphony.sb3")
+            result = build_sb3(midi, output_path, sound_limit=100)
+
+        self.assertEqual(MUSIC_CONCURRENCY_LIMIT, 30)
+        self.assertEqual(result["max_polyphony"], 30)
+        self.assertEqual(result["polyphony_limit"], 30)
+        self.assertEqual(result["removed_notes"], 1)
+        self.assertTrue(any("simultaneous sounds" in w for w in result["warnings"]))
+
+    def test_note_duration_is_capped_at_scratch_maximum(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
+            MIDIEvent(101 * 96, "note_off", channel=0, note=60, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "long_note.sb3")
+            result = build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        duration_values = project["targets"][0]["lists"]["list_DurationBeats"][1]
+        self.assertEqual(duration_values, [100.0])
+        self.assertEqual(result["duration_limited_notes"], 1)
+        self.assertTrue(any("100-beat maximum" in w for w in result["warnings"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
