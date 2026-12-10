@@ -475,8 +475,9 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
         "groupEndIndex", "noteDuration", "notePitch", "noteInstrument",
         "noteVolume",
     ]
+    # These are sprite-local variables, not Stage cloud variables.
     variables = {
-        f"var_{name}": [name, 0, True]
+        f"var_{name}": [name, 0]
         for name in variable_names
     }
     var_ids = {name: f"var_{name}" for name in variable_names}
@@ -1066,7 +1067,7 @@ def main():
     parser.add_argument(
         "--sound", type=int, default=DEFAULT_SOUND_LIMIT,
         metavar="1-300",
-        help="Maximum simultaneous notes (default: 30)"
+        help="Maximum note-ons per 0.5s and requested polyphony (default: 30)"
     )
     args = parser.parse_args()
 
