@@ -473,7 +473,7 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
     variable_names = [
         "index", "groupIndex", "previousStart", "groupStart",
         "groupEndIndex", "noteDuration", "notePitch", "noteInstrument",
-        "noteVolume",
+        "noteVolume", "noteIsDrum",
     ]
     # These are sprite-local variables, not Stage cloud variables.
     variables = {
@@ -730,6 +730,9 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
     set_volume = add_set_from_list(
         repeat_notes, "noteVolume", "Volume", "index"
     )
+    set_is_drum = add_set_from_list(
+        repeat_notes, "noteIsDrum", "IsDrum", "index"
+    )
     create_clone = _add_block(
         blocks, counter, "control_create_clone_of", parent=repeat_notes
     )
@@ -748,7 +751,7 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
 
     procedure_body = [
         set_duration, set_pitch, set_instrument, set_volume,
-        create_clone, increment_note,
+        set_is_drum, create_clone, increment_note,
     ]
     for left, right in zip(procedure_body, procedure_body[1:]):
         _link(blocks, left, right)
@@ -771,10 +774,43 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
         volume_reporter, 4, "100"
     )
 
-    set_instrument_clone = _add_block(
-        blocks, counter, "music_midiSetInstrument", parent=set_volume_clone
+    play_if_drum = _add_block(
+        blocks, counter, "control_if_else", parent=set_volume_clone
     )
-    blocks[set_volume_clone]["next"] = set_instrument_clone
+    blocks[set_volume_clone]["next"] = play_if_drum
+
+    is_drum_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteIsDrum"], "noteIsDrum",
+        play_if_drum
+    )
+    is_drum_condition = _add_block(
+        blocks, counter, "operator_gt", parent=play_if_drum
+    )
+    blocks[is_drum_condition]["inputs"] = {
+        "OPERAND1": _reporter_input(is_drum_reporter, 4, "0"),
+        "OPERAND2": _number_input(0),
+    }
+    blocks[play_if_drum]["inputs"]["CONDITION"] = [2, is_drum_condition]
+
+    # MIDI channel 10 (zero-based channel 9) uses Scratch's GM drum mapper.
+    play_drum = _add_block(
+        blocks, counter, "music_midiPlayDrumForBeats", parent=play_if_drum
+    )
+    drum_pitch_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["notePitch"], "notePitch", play_drum
+    )
+    drum_duration_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteDuration"], "noteDuration", play_drum
+    )
+    blocks[play_drum]["inputs"] = {
+        "DRUM": _reporter_input(drum_pitch_reporter, 4, "36"),
+        "BEATS": _reporter_input(drum_duration_reporter, 4, "0.25"),
+    }
+    blocks[play_if_drum]["inputs"]["SUBSTACK"] = [2, play_drum]
+
+    set_instrument_clone = _add_block(
+        blocks, counter, "music_midiSetInstrument", parent=play_if_drum
+    )
     instrument_reporter = _add_variable_reporter(
         blocks, counter, var_ids["noteInstrument"],
         "noteInstrument", set_instrument_clone
@@ -797,11 +833,12 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
         "NOTE": _reporter_input(pitch_reporter, 4, "60"),
         "BEATS": _reporter_input(duration_reporter, 4, "0.25"),
     }
+    blocks[play_if_drum]["inputs"]["SUBSTACK2"] = [2, set_instrument_clone]
 
     delete_clone = _add_block(
-        blocks, counter, "control_delete_this_clone", parent=play_note
+        blocks, counter, "control_delete_this_clone", parent=play_if_drum
     )
-    blocks[play_note]["next"] = delete_clone
+    blocks[play_if_drum]["next"] = delete_clone
 
     return sprite, {f"{asset_id}.svg": svg}
 
@@ -846,6 +883,7 @@ def _build_stage(note_rows, tempo_points):
         "Pitch": [row[2] for row in note_rows],
         "Instrument": [row[3] for row in note_rows],
         "Volume": [row[5] for row in note_rows],
+        "IsDrum": [row[6] for row in note_rows],
         "TimelineSeconds": timeline_seconds,
         "TimelineTempoBPM": timeline_tempo_bpm,
         "TimelineEndIndices": timeline_end_indices,
@@ -959,6 +997,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
             int(note.instrument),
             int(note.start),
             effective_volume,
+            int(note.channel == 9),
         ))
     rows.sort(key=lambda row: (row[0], row[4]))
 
