@@ -137,6 +137,28 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(volume_values[0], 64 * 100 / 127, places=2)
 
 
+
+    def test_gm_volume_defaults_and_cc121_reset_behavior(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=127),
+            MIDIEvent(10, "note_off", channel=0, note=60, velocity=0),
+            MIDIEvent(15, "volume", channel=0, value=64),
+            MIDIEvent(15, "expression", channel=0, value=32),
+            MIDIEvent(20, "note_on", channel=0, note=61, velocity=127),
+            MIDIEvent(25, "note_off", channel=0, note=61, velocity=0),
+            MIDIEvent(30, "channel_mode", channel=0, controller=121, value=0),
+            MIDIEvent(40, "note_on", channel=0, note=62, velocity=127),
+            MIDIEvent(50, "note_off", channel=0, note=62, velocity=0),
+        ]], midi_format=0)
+
+        notes = {note.pitch: note for note in _midi_notes(midi)}
+        self.assertEqual(notes[60].volume, 100)
+        self.assertEqual(notes[60].expression, 127)
+        self.assertEqual(notes[61].volume, 64)
+        self.assertEqual(notes[61].expression, 32)
+        self.assertEqual(notes[62].volume, 64)
+        self.assertEqual(notes[62].expression, 127)
+
     def test_cc120_stops_active_and_sustained_notes(self):
         midi = make_midi([[
             MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
