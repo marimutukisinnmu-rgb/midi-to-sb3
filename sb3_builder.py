@@ -76,27 +76,13 @@ def _ordered_track_events(track_index, track):
 def _notes_from_events(ordered_events):
     """Pair note events while applying channel state across the merged MIDI stream."""
     active = defaultdict(deque)
-    sustained = defaultdict(list)
+    sustained = defaultdict(deque)
     programs = defaultdict(int)
     volumes = defaultdict(lambda: 127)
     expressions = defaultdict(lambda: 127)
     sustain_on = defaultdict(bool)
     notes = []
     last_tick = 0
-
-    def finish_note(note_data, end_tick):
-        start, velocity, program, volume, expression = note_data
-        if end_tick > start:
-            notes.append(Note(
-                start=start,
-                end=end_tick,
-                pitch=max(0, min(130, current_pitch)),
-                velocity=velocity,
-                channel=current_channel,
-                instrument=program + 1,
-                volume=volume,
-                expression=expression,
-            ))
 
     for tick, _, _, event in ordered_events:
         last_tick = max(last_tick, tick)
@@ -124,7 +110,7 @@ def _notes_from_events(ordered_events):
                     if pitch[0] != channel:
                         continue
                     while note_queue:
-                        note_data = note_queue.pop(0)
+                        note_data = note_queue.popleft()
                         start, velocity, program, volume, expression = note_data
                         if tick > start:
                             notes.append(Note(
@@ -187,7 +173,7 @@ def _notes_from_events(ordered_events):
 
     for (channel, pitch), queue in sustained.items():
         while queue:
-            start, velocity, program, volume, expression = queue.pop(0)
+            start, velocity, program, volume, expression = queue.popleft()
             if last_tick > start:
                 notes.append(Note(
                     start=start,
