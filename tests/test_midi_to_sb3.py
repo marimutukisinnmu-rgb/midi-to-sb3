@@ -154,6 +154,27 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertTrue(any("simultaneous sounds" in w for w in result["warnings"]))
 
 
+    def test_channel_10_uses_scratch_midi_drum_block(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=9, note=36, velocity=100),
+            MIDIEvent(96, "note_off", channel=9, note=36, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "drums.sb3")
+            build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        stage_lists = project["targets"][0]["lists"]
+        self.assertEqual(stage_lists["list_IsDrum"][1], [1])
+        worker_opcodes = {
+            block["opcode"]
+            for block in project["targets"][1]["blocks"].values()
+        }
+        self.assertIn("music_midiPlayDrumForBeats", worker_opcodes)
+        self.assertIn("control_if_else", worker_opcodes)
+
     def test_worker_variables_are_not_cloud_variables(self):
         midi = make_midi([[
             MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
