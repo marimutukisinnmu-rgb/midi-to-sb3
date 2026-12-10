@@ -34,9 +34,9 @@ If the output path is omitted, a Save dialog is opened.
 - Tempo changes, with BPM clamped to Scratch Music's 20–500 BPM range.
 - Note On, Note Off, and Note On with velocity 0.
 - Program Change, mapped through Scratch Music's built-in 128-GM-program to 21-instrument mapping.
-- CC7 Channel Volume and CC11 Expression. Values are sampled when each note begins and combined with note velocity to approximate note loudness.
+- CC7 Channel Volume and CC11 Expression. Values are sampled when each note begins; GM defaults are CC7=100 and CC11=127. Their square-law response is combined with a linear velocity approximation for Scratch volume.
 - CC64 Sustain/Damper pedal. Note durations are extended until the pedal is released.
-- CC120 All Sound Off, CC121 Reset All Controllers, and CC123 All Notes Off. CC124–127 also apply their All Notes Off side effect; their channel-mode behavior is not otherwise emulated.
+- CC120 All Sound Off, CC121 Reset All Controllers (including CC11 and sustain, but not CC7), and CC123 All Notes Off. CC124–127 also apply their All Notes Off side effect; their channel-mode behavior is not otherwise emulated.
 - MIDI channel 10 (zero-based channel 9) uses Scratch Music's MIDI drum mapper instead of melodic instruments.
 - Notes are paired FIFO by MIDI channel and pitch across all tracks. Channel program/controller state is shared across tracks, as in a merged MIDI stream.
 
