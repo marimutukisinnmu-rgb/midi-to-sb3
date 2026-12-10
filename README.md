@@ -36,6 +36,7 @@ If the output path is omitted, a Save dialog is opened.
 - Program Change, mapped through Scratch Music's built-in 128-GM-program to 21-instrument mapping.
 - CC7 Channel Volume and CC11 Expression. Values are sampled when each note begins and combined with note velocity to approximate note loudness.
 - CC64 Sustain/Damper pedal. Note durations are extended until the pedal is released.
+- MIDI channel 10 (zero-based channel 9) uses Scratch Music's MIDI drum mapper instead of melodic instruments.
 - Notes are paired FIFO by MIDI channel and pitch across all tracks. Channel program/controller state is shared across tracks, as in a merged MIDI stream.
 
 For events at the same tick in different tracks, the converter uses track order and then original event order as a deterministic tie-breaker.
