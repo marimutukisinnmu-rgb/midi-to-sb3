@@ -58,23 +58,47 @@ def _event_value(event, name, default=None):
     return getattr(event, name, default)
 
 
-def _track_notes(track):
-    """Pair Note On/Off events and retain the 1-based GM program number."""
-    active = defaultdict(deque)
-    programs = defaultdict(int)
-    # MIDI CC 7 defaults to 127 here so files without explicit volume events
-    # retain the existing full-volume behavior.
-    volumes = defaultdict(lambda: 127)
-    expressions = defaultdict(lambda: 127)
-    notes = []
-    events = sorted(
+def _ordered_track_events(track_index, track):
+    """Yield one track's events in stable tick order."""
+    ordered = sorted(
         enumerate(track.events),
         key=lambda item: (int(_event_value(item[1], "tick", 0)), item[0])
     )
+    for event_index, event in ordered:
+        yield (
+            int(_event_value(event, "tick", 0)),
+            track_index,
+            event_index,
+            event,
+        )
+
+
+def _notes_from_events(ordered_events):
+    """Pair note events while applying channel state across the merged MIDI stream."""
+    active = defaultdict(deque)
+    sustained = defaultdict(list)
+    programs = defaultdict(int)
+    volumes = defaultdict(lambda: 127)
+    expressions = defaultdict(lambda: 127)
+    sustain_on = defaultdict(bool)
+    notes = []
     last_tick = 0
 
-    for _, event in events:
-        tick = int(_event_value(event, "tick", 0))
+    def finish_note(note_data, end_tick):
+        start, velocity, program, volume, expression = note_data
+        if end_tick > start:
+            notes.append(Note(
+                start=start,
+                end=end_tick,
+                pitch=max(0, min(130, current_pitch)),
+                velocity=velocity,
+                channel=current_channel,
+                instrument=program + 1,
+                volume=volume,
+                expression=expression,
+            ))
+
+    for tick, _, _, event in ordered_events:
         last_tick = max(last_tick, tick)
         event_type = _event_value(event, "type")
         channel = int(_event_value(event, "channel", 0) or 0)
@@ -93,6 +117,28 @@ def _track_notes(track):
                 0, min(127, int(_event_value(event, "value", 127)))
             )
 
+        elif event_type == "sustain":
+            pedal_down = int(_event_value(event, "value", 0)) >= 64
+            if sustain_on[channel] and not pedal_down:
+                for pitch, note_queue in list(sustained.items()):
+                    if pitch[0] != channel:
+                        continue
+                    while note_queue:
+                        note_data = note_queue.pop(0)
+                        start, velocity, program, volume, expression = note_data
+                        if tick > start:
+                            notes.append(Note(
+                                start=start,
+                                end=tick,
+                                pitch=max(0, min(130, pitch[1])),
+                                velocity=velocity,
+                                channel=channel,
+                                instrument=program + 1,
+                                volume=volume,
+                                expression=expression,
+                            ))
+            sustain_on[channel] = pedal_down
+
         elif event_type == "note_on":
             pitch = int(_event_value(event, "note", 0))
             velocity = int(_event_value(event, "velocity", 0))
@@ -105,19 +151,25 @@ def _track_notes(track):
             pitch = int(_event_value(event, "note", 0))
             queue = active[(channel, pitch)]
             if queue:
-                start, velocity, program, volume, expression = queue.popleft()
-                if tick > start:
-                    notes.append(Note(
-                        start=start,
-                        end=tick,
-                        pitch=max(0, min(130, pitch)),
-                        velocity=velocity,
-                        channel=channel,
-                        instrument=program + 1,
-                        volume=volume,
-                        expression=expression,
-                    ))
+                note_data = queue.popleft()
+                if sustain_on[channel]:
+                    sustained[(channel, pitch)].append(note_data)
+                else:
+                    start, velocity, program, volume, expression = note_data
+                    if tick > start:
+                        notes.append(Note(
+                            start=start,
+                            end=tick,
+                            pitch=max(0, min(130, pitch)),
+                            velocity=velocity,
+                            channel=channel,
+                            instrument=program + 1,
+                            volume=volume,
+                            expression=expression,
+                        ))
 
+    # Close notes which never received a Note Off, including notes held by
+    # a sustain pedal which was never released before the end of the stream.
     for (channel, pitch), queue in active.items():
         while queue:
             start, velocity, program, volume, expression = queue.popleft()
@@ -133,8 +185,40 @@ def _track_notes(track):
                     expression=expression,
                 ))
 
+    for (channel, pitch), queue in sustained.items():
+        while queue:
+            start, velocity, program, volume, expression = queue.pop(0)
+            if last_tick > start:
+                notes.append(Note(
+                    start=start,
+                    end=last_tick,
+                    pitch=max(0, min(130, pitch)),
+                    velocity=velocity,
+                    channel=channel,
+                    instrument=program + 1,
+                    volume=volume,
+                    expression=expression,
+                ))
+
     return notes
 
+
+def _track_notes(track):
+    """Pair note events in one track (kept as a compatibility helper)."""
+    return _notes_from_events(_ordered_track_events(0, track))
+
+
+def _midi_notes(midi):
+    """Merge all tracks so program and controller state is shared by MIDI channel."""
+    streams = [
+        _ordered_track_events(track_index, track)
+        for track_index, track in enumerate(midi.tracks)
+    ]
+    ordered_events = heapq.merge(
+        *streams,
+        key=lambda item: (item[0], item[1], item[2])
+    )
+    return _notes_from_events(ordered_events)
 
 def _build_tempo_map(midi):
     """Return a clamped tick->seconds converter and normalized tempo points."""
@@ -250,7 +334,7 @@ def _note_priority(note, ticks_per_beat):
 
 
 def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
-                    nps_window_seconds=0.5):
+                    nps_window_seconds=0.5, polyphony_limit=None):
     """Enforce both a sliding NPS window and simultaneous-note limit.
 
     A note is removed as a whole. On overload, the quietest note is discarded;
@@ -259,6 +343,8 @@ def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
     """
     if not notes:
         return [], 0
+    if polyphony_limit is None:
+        polyphony_limit = sound_limit
 
     kept = [True] * len(notes)
     active = {}
@@ -300,7 +386,7 @@ def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
 
         # Enforce simultaneous polyphony independently of the NPS limit.
         active[index] = note
-        if len(active) > sound_limit:
+        if len(active) > polyphony_limit:
             lowest_index = min(
                 active,
                 key=lambda i: (_note_priority(notes[i], ticks_per_beat), i)
@@ -752,26 +838,22 @@ def _build_stage(note_rows, tempo_points):
     timeline_seconds = []
     timeline_tempo_bpm = []
     timeline_end_indices = []
+    seconds_by_tick = {
+        int(tick): seconds for tick, seconds, _ in tempo_points
+    }
     current_bpm = 120.0
 
     for tick in timeline_ticks:
         if tick in tempo_by_tick:
             current_bpm = tempo_by_tick[tick]
-        timeline_seconds.append(
-            next((seconds for t, seconds, _ in tempo_points if t == tick),
-                 None)
-        )
+        timeline_seconds.append(seconds_by_tick[tick])
         timeline_tempo_bpm.append(round(current_bpm, 6))
         if tick in notes_by_tick:
             timeline_end_indices.append(notes_by_tick[tick][-1][0])
         else:
             timeline_end_indices.append(0)
 
-    # Ensure every timeline point has an absolute timestamp. Tempo points and
-    # note starts share the same tick->seconds converter supplied by the caller.
-    if any(value is None for value in timeline_seconds):
-        raise SB3BuildError("Timeline is missing a tempo-converted timestamp.")
-
+    # Every note start is inserted into the timeline tempo points by the caller.
     list_values = {
         "DurationBeats": [row[1] for row in note_rows],
         "Pitch": [row[2] for row in note_rows],
@@ -834,9 +916,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         )
     sound_limit = int(sound_limit)
 
-    notes = []
-    for track in midi.tracks:
-        notes.extend(_track_notes(track))
+    notes = _midi_notes(midi)
     notes.sort(key=lambda note: (note.start, note.end, note.channel, note.pitch))
 
     tick_to_seconds, tempo_points = _build_tempo_map(midi)
@@ -846,27 +926,44 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         notes, tick_to_seconds, NPS_WINDOW_SECONDS
     )
     original_note_count = len(notes)
+    # Scratch's Music extension has a hard 30-sound concurrency limit.
+    # Keep the requested rolling note-on cap, but never generate more
+    # simultaneous notes than the extension can actually play.
+    polyphony_limit = min(sound_limit, MUSIC_CONCURRENCY_LIMIT)
     notes, removed_notes = _trim_polyphony(
         notes, sound_limit, midi.ticks_per_beat, tick_to_seconds,
-        nps_window_seconds=NPS_WINDOW_SECONDS
+        nps_window_seconds=NPS_WINDOW_SECONDS,
+        polyphony_limit=polyphony_limit
     )
     maximum = _max_polyphony(notes)
     nps_window_maximum = _max_notes_in_window(
         notes, tick_to_seconds, NPS_WINDOW_SECONDS
     )
     rows = []
+    duration_limited_notes = 0
+    tempo_ticks = [tick for tick, _, _ in tempo_points]
+    tempo_bpms = [bpm for _, _, bpm in tempo_points]
     for note in notes:
         start_seconds = tick_to_seconds(note.start)
         end_seconds = tick_to_seconds(note.end)
         duration_seconds = max(0.001, end_seconds - start_seconds)
-        start_bpm = next(
-            bpm for tick, _, bpm in reversed(tempo_points)
-            if tick <= note.start
-        )
+        tempo_index = max(0, bisect.bisect_right(tempo_ticks, note.start) - 1)
+        start_bpm = tempo_bpms[tempo_index]
+
         # Scratch Music captures the current tempo when the note starts.
-        # Express the full MIDI wall-clock duration in beats at that BPM.
-        duration_beats = max(
+        # Express the MIDI wall-clock duration in beats at that BPM.
+        requested_duration_beats = max(
             0.001, duration_seconds * start_bpm / 60.0
+        )
+        if requested_duration_beats > MAX_MUSIC_BEATS:
+            duration_limited_notes += 1
+        duration_beats = min(requested_duration_beats, MAX_MUSIC_BEATS)
+
+        # Scratch Music has no MIDI velocity input. Approximate velocity
+        # together with CC7 and CC11 using the sprite's 0-100% volume.
+        effective_volume = round(
+            note.velocity * note.volume * note.expression * 100 / (127 ** 3),
+            2,
         )
         rows.append((
             start_seconds,
@@ -874,7 +971,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
             int(note.pitch),
             int(note.instrument),
             int(note.start),
-            round(note.volume * note.expression * 100 / (127 * 127), 2),
+            effective_volume,
         ))
     rows.sort(key=lambda row: (row[0], row[4]))
 
@@ -917,6 +1014,19 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         for name, data in {**stage_assets, **worker_assets}.items():
             archive.writestr(name, data)
 
+    warnings = []
+    if original_maximum > MUSIC_CONCURRENCY_LIMIT:
+        warnings.append(
+            f"Original polyphony reached {original_maximum}; Scratch Music "
+            f"supports at most {MUSIC_CONCURRENCY_LIMIT} simultaneous sounds, "
+            "so overlapping notes were reduced."
+        )
+    if duration_limited_notes:
+        warnings.append(
+            f"{duration_limited_notes} notes exceeded Scratch Music's "
+            f"{MAX_MUSIC_BEATS:g}-beat maximum and were shortened to that limit."
+        )
+
     return {
         "output": output_path,
         "tracks": len(midi.tracks),
@@ -930,12 +1040,10 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         "voices": maximum,
         "max_polyphony": maximum,
         "sound_limit": sound_limit,
+        "polyphony_limit": polyphony_limit,
         "music_concurrency_limit": MUSIC_CONCURRENCY_LIMIT,
-        "warnings": (
-            [f"Could not reduce polyphony to --sound {sound_limit}; "
-             f"remaining maximum is {maximum}."]
-            if maximum > sound_limit else []
-        ),
+        "duration_limited_notes": duration_limited_notes,
+        "warnings": warnings,
         "list_items": len(rows),
         "tick_groups": sum(1 for end_index in stage_lists["TimelineEndIndices"][1] if end_index),
     }
@@ -1023,7 +1131,7 @@ def main():
         print(
             "Max Polyphony: "
             f"{result['original_max_polyphony']} -> "
-            f"{result['max_polyphony']} (limit: {result['sound_limit']})"
+            f"{result['max_polyphony']} (limit: {result['polyphony_limit']})"
         )
         print(f"Stage list items: {result['list_items']}")
         print(f"Tick groups: {result['tick_groups']}")
