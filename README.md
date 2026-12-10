@@ -1,0 +1,69 @@
+# MIDI to SB3
+
+Convert Standard MIDI Files to Scratch 3.0 projects using the built-in Music extension.
+
+The generated project stores note data in Stage lists and uses a hidden worker sprite to schedule notes by MIDI tick. Notes beginning at the same tick are spawned as a batch of clones.
+
+## Requirements
+
+- Python 3.10 or newer
+- No third-party Python packages are required
+
+## Usage
+
+```powershell
+python sb3_builder.py input.mid output.sb3
+```
+
+Limit note density and polyphony:
+
+```powershell
+python sb3_builder.py input.mid output.sb3 --sound 170
+```
+
+`--sound` accepts values from 1 to 300. It limits both:
+- Note-on events in every trailing 0.5-second window.
+- Simultaneously sounding notes, subject to Scratch Music's lower hard limit.
+
+If the output path is omitted, a Save dialog is opened.
+
+## MIDI support
+
+- Standard MIDI File formats 0 and 1.
+- PPQ (ticks-per-quarter-note) time division.
+- Tempo changes, with BPM clamped to Scratch Music's 20–500 BPM range.
+- Note On, Note Off, and Note On with velocity 0.
+- Program Change, mapped through Scratch Music's built-in 128-GM-program to 21-instrument mapping.
+- CC7 Channel Volume and CC11 Expression. Values are sampled when each note begins and combined with note velocity to approximate note loudness.
+- CC64 Sustain/Damper pedal. Note durations are extended until the pedal is released.
+- Notes are paired FIFO by MIDI channel and pitch across all tracks. Channel program/controller state is shared across tracks, as in a merged MIDI stream.
+
+For events at the same tick in different tracks, the converter uses track order and then original event order as a deterministic tie-breaker.
+
+## Scratch Music limits and approximations
+
+Scratch's built-in Music extension currently defines:
+- 30 simultaneous sounds.
+- 100 beats maximum for a play-note duration.
+- MIDI note range 0–130.
+- Tempo range 20–500 BPM.
+
+The converter applies a conservative 30-note polyphony ceiling even when `--sound` is higher. `--sound` still controls the rolling 0.5-second note-on limit. Notes longer than 100 beats are shortened to 100 beats and reported in the build warnings.
+
+Scratch Music does not expose a MIDI velocity input, so velocity is approximated through the sprite's volume setting. CC7 and CC11 changes during a note that has already started are not followed in real time; the values at note-on are used. Instrument sounds are approximations using Scratch's 21 built-in instruments, not a full General MIDI sound bank.
+
+MIDI Format 2 (independent sequences) and SMPTE time division are not supported.
+
+## Tests
+
+Run the standard-library test suite:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+## References
+
+- [MIDI 1.0 Control Change Messages](https://midi.org/midi-1-0-control-change-messages)
+- [Scratch VM Music extension](https://github.com/scratchfoundation/scratch-vm/blob/develop/src/extensions/scratch3_music/index.js)
+- [Standard MIDI Files](https://midi.org/standard-midi-files)
