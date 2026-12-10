@@ -106,7 +106,7 @@ def _notes_from_events(ordered_events):
         elif event_type == "sustain":
             pedal_down = int(_event_value(event, "value", 0)) >= 64
             if sustain_on[channel] and not pedal_down:
-                for pitch, note_queue in list(sustained.items()):
+                for pitch, note_queue in sustained.items():
                     if pitch[0] != channel:
                         continue
                     while note_queue:
@@ -963,11 +963,13 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
 
     # Add note-only ticks to the tempo map so the manager can schedule them.
     timeline_tempo_points = list(tempo_points)
-    tempo_ticks = {tick for tick, _, _ in timeline_tempo_points}
-    for tick in sorted({row[4] for row in rows} - tempo_ticks):
+    known_tempo_ticks = {tick for tick, _, _ in timeline_tempo_points}
+    for tick in sorted({row[4] for row in rows} - known_tempo_ticks):
+        tempo_index = max(
+            0, bisect.bisect_right(tempo_ticks, tick) - 1
+        )
         timeline_tempo_points.append((
-            tick, tick_to_seconds(tick),
-            next(bpm for t, _, bpm in reversed(tempo_points) if t <= tick)
+            tick, tick_to_seconds(tick), tempo_bpms[tempo_index]
         ))
     timeline_tempo_points.sort(key=lambda item: item[0])
 
