@@ -33,6 +33,26 @@ DEFAULT_MIDI_TEMPO = 500000
 DEFAULT_SOUND_LIMIT = 30
 MAX_MUSIC_BEATS = 100.0
 
+# The colorful square-face costume copied from the user's reference SB3.
+# It is only included when the optional -i visual mode is enabled.
+VISUAL_COSTUME_SVG = (
+    b'<svg version="1.1" xmlns="http://www.w3.org/2000/svg" '
+    b'xmlns:xlink="http://www.w3.org/1999/xlink" width="43.125" '
+    b'height="42.125" viewBox="0,0,43.125,42.125">'
+    b'<g transform="translate(-218.4375,-158.9375)"><g stroke-miterlimit="10">'
+    b'<path d="M240,181v-1h1v1z" fill-opacity="0" fill="#ffffff" '
+    b'stroke="none" stroke-width="1"/>'
+    b'<path d="M219.4375,200.0625v-40.125h41.125v40.125z" '
+    b'fill="#9966ff" stroke="#000000" stroke-width="2"/>'
+    b'<path d="M249.8993,174.91753c0,-1.38071 1.11929,-2.5 2.5,-2.5'
+    b'c1.38071,0 2.5,1.11929 2.5,2.5c0,1.38071 -1.11929,2.5 -2.5,2.5z" '
+    b'fill="#000000" stroke="none" stroke-width="0.5"/>'
+    b'<path d="M250.2743,188.66753c0,-1.38071 1.11929,-2.5 2.5,-2.5'
+    b'c1.38071,0 2.5,1.11929 2.5,2.5c0,1.38071 -1.11929,2.5 -2.5,2.5z" '
+    b'fill="#000000" stroke="none" stroke-width="0.5"/>'
+    b'</g></g></svg>'
+)
+
 
 @dataclass
 class Note:
@@ -503,7 +523,8 @@ def _link(blocks, previous_id, next_id):
         blocks[previous_id]["next"] = next_id
 
 
-def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
+def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1,
+                         visual_mode=False):
     """Build one manager sprite and a preallocated pool of persistent voices."""
     variable_names = [
         "voiceSlot", "voiceCursor", "voiceStartIndex", "voiceEndIndex",
@@ -517,20 +538,27 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     }
     var_ids = {name: f"var_{name}" for name in variable_names}
 
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" '
-        'viewBox="0 0 1 1"><rect width="1" height="1" '
-        'fill="#ffffff" fill-opacity="0"/></svg>'
-    ).encode("utf-8")
+    if visual_mode:
+        svg = VISUAL_COSTUME_SVG
+        rotation_center = (21.5625, 21.0625)
+        costume_name = "Colorful Dice"
+    else:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" '
+            'viewBox="0 0 1 1"><rect width="1" height="1" '
+            'fill="#ffffff" fill-opacity="0"/></svg>'
+        ).encode("utf-8")
+        rotation_center = (0, 0)
+        costume_name = "costume1"
     asset_id = hashlib.md5(svg).hexdigest()
     costume = {
         "assetId": asset_id,
-        "name": "costume1",
+        "name": costume_name,
         "bitmapResolution": 1,
         "dataFormat": "svg",
         "md5ext": f"{asset_id}.svg",
-        "rotationCenterX": 0,
-        "rotationCenterY": 0,
+        "rotationCenterX": rotation_center[0],
+        "rotationCenterY": rotation_center[1],
     }
 
     sprite = {
@@ -549,7 +577,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         "visible": False,
         "x": 0,
         "y": 0,
-        "size": 1,
+        "size": 80 if visual_mode else 1,
         "direction": 90,
         "draggable": False,
         "rotationStyle": "all around",
@@ -574,6 +602,16 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
             fields={"VARIABLE": [variable_name, var_ids[variable_name]]},
             inputs={"VALUE": _number_input(value)}
         )
+
+    def add_random_reporter(parent_id, minimum=1, maximum=360):
+        random_id = _add_block(
+            blocks, counter, "operator_random", parent=parent_id
+        )
+        blocks[random_id]["inputs"] = {
+            "FROM": _number_input(minimum),
+            "TO": _number_input(maximum),
+        }
+        return random_id
 
     def procedure_mutation(proccode, warp=True):
         return {
@@ -606,10 +644,17 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     blocks[flag]["next"] = set_tempo
     hide = _add_block(blocks, counter, "looks_hide", parent=set_tempo)
     blocks[set_tempo]["next"] = hide
+    manager_tail = hide
+    if visual_mode:
+        clear_pen = _add_block(
+            blocks, counter, "pen_clear", parent=manager_tail
+        )
+        _link(blocks, manager_tail, clear_pen)
+        manager_tail = clear_pen
     reset_timer = _add_block(
-        blocks, counter, "sensing_resettimer", parent=hide
+        blocks, counter, "sensing_resettimer", parent=manager_tail
     )
-    blocks[hide]["next"] = reset_timer
+    _link(blocks, manager_tail, reset_timer)
 
     init_voice_slot = add_variable_set(reset_timer, "voiceSlot", 1)
     blocks[reset_timer]["next"] = init_voice_slot
@@ -659,10 +704,29 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         blocks, counter, "control_start_as_clone",
         top_level=True, x=800, y=40
     )
+    clone_setup_tail = clone_hat
+    if visual_mode:
+        show_clone = _add_block(
+            blocks, counter, "looks_show", parent=clone_setup_tail
+        )
+        _link(blocks, clone_setup_tail, show_clone)
+        clone_setup_tail = show_clone
+
+        goto_random = _add_block(
+            blocks, counter, "motion_goto", parent=clone_setup_tail
+        )
+        goto_menu = _add_block(
+            blocks, counter, "motion_goto_menu", parent=goto_random,
+            fields={"TO": ["_random_", None]}, shadow=True
+        )
+        blocks[goto_random]["inputs"]["TO"] = [1, goto_menu]
+        _link(blocks, clone_setup_tail, goto_random)
+        clone_setup_tail = goto_random
+
     set_start_index = add_set_from_list(
-        clone_hat, "voiceStartIndex", "VoiceStartIndices", "voiceSlot"
+        clone_setup_tail, "voiceStartIndex", "VoiceStartIndices", "voiceSlot"
     )
-    blocks[clone_hat]["next"] = set_start_index
+    _link(blocks, clone_setup_tail, set_start_index)
     set_end_index = add_set_from_list(
         set_start_index, "voiceEndIndex", "VoiceEndIndices", "voiceSlot"
     )
@@ -678,10 +742,58 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     blocks[set_cursor]["inputs"]["VALUE"] = _reporter_input(cursor_reporter)
     blocks[set_end_index]["next"] = set_cursor
 
+    clone_visual_tail = set_cursor
+    if visual_mode:
+        point_random = _add_block(
+            blocks, counter, "motion_pointindirection",
+            parent=clone_visual_tail
+        )
+        direction_value = add_random_reporter(point_random)
+        blocks[point_random]["inputs"]["DIRECTION"] = _reporter_input(
+            direction_value, 4, "90"
+        )
+        _link(blocks, clone_visual_tail, point_random)
+        clone_visual_tail = point_random
+
+        set_color_effect = _add_block(
+            blocks, counter, "looks_seteffectto", parent=clone_visual_tail,
+            fields={"EFFECT": ["COLOR", None]}
+        )
+        color_effect_value = add_random_reporter(set_color_effect)
+        blocks[set_color_effect]["inputs"]["VALUE"] = _reporter_input(
+            color_effect_value, 4, "0"
+        )
+        _link(blocks, clone_visual_tail, set_color_effect)
+        clone_visual_tail = set_color_effect
+
+        set_pen_color = _add_block(
+            blocks, counter, "pen_setPenColorParamTo",
+            parent=clone_visual_tail
+        )
+        pen_color_menu = _add_block(
+            blocks, counter, "pen_menu_colorParam",
+            parent=set_pen_color,
+            fields={"colorParam": ["color", None]},
+            shadow=True
+        )
+        pen_color_value = add_random_reporter(set_pen_color)
+        blocks[set_pen_color]["inputs"] = {
+            "COLOR_PARAM": [1, pen_color_menu],
+            "VALUE": _reporter_input(pen_color_value, 4, "50"),
+        }
+        _link(blocks, clone_visual_tail, set_pen_color)
+        clone_visual_tail = set_pen_color
+
+        pen_down = _add_block(
+            blocks, counter, "pen_penDown", parent=clone_visual_tail
+        )
+        _link(blocks, clone_visual_tail, pen_down)
+        clone_visual_tail = pen_down
+
     repeat_notes = _add_block(
-        blocks, counter, "control_repeat", parent=set_cursor
+        blocks, counter, "control_repeat", parent=clone_visual_tail
     )
-    blocks[set_cursor]["next"] = repeat_notes
+    _link(blocks, clone_visual_tail, repeat_notes)
 
     # Repeat (voiceEndIndex - voiceStartIndex + 1) times.
     subtract_count = _add_block(
@@ -802,6 +914,30 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         (play_call, increment_cursor),
     ]:
         _link(blocks, left, right)
+
+    loop_tail = increment_cursor
+    if visual_mode:
+        move_steps = _add_block(
+            blocks, counter, "motion_movesteps", parent=loop_tail,
+            inputs={"STEPS": _number_input(10)}
+        )
+        _link(blocks, loop_tail, move_steps)
+        bounce_edge = _add_block(
+            blocks, counter, "motion_ifonedgebounce", parent=move_steps
+        )
+        _link(blocks, move_steps, bounce_edge)
+        change_color = _add_block(
+            blocks, counter, "looks_changeeffectby", parent=bounce_edge,
+            fields={"EFFECT": ["COLOR", None]}
+        )
+        cursor_value = _add_variable_reporter(
+            blocks, counter, var_ids["voiceCursor"], "voiceCursor",
+            change_color
+        )
+        blocks[change_color]["inputs"]["CHANGE"] = _reporter_input(
+            cursor_value, 4, "25"
+        )
+        _link(blocks, bounce_edge, change_color)
     blocks[repeat_notes]["inputs"]["SUBSTACK"] = [2, set_note_index]
 
     delete_clone = _add_block(
@@ -975,7 +1111,7 @@ def _build_stage(note_rows, voice_queues):
 
 
 def build_sb3(midi, output_path, project_name="MIDI Project",
-              sound_limit=DEFAULT_SOUND_LIMIT):
+              sound_limit=DEFAULT_SOUND_LIMIT, visual_mode=False):
     """Build an SB3 project using a fixed pool of persistent voice clones."""
     if midi is None:
         raise SB3BuildError("MIDI parsing was skipped (polyphony limit reached)")
@@ -1061,13 +1197,14 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
     )
     counter = [0]
     worker, worker_assets = _build_worker_sprite(
-        stage_lists, counter, voice_pool_size
+        stage_lists, counter, voice_pool_size,
+        visual_mode=visual_mode
     )
 
     project = {
         "targets": [stage, worker],
         "monitors": [],
-        "extensions": ["music"],
+        "extensions": ["music", "pen"] if visual_mode else ["music"],
         "meta": {
             "semver": "3.0.0",
             "vm": "0.2.0",
@@ -1121,11 +1258,12 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         "warnings": warnings,
         "list_items": len(rows),
         "tick_groups": len({row[4] for row in rows}),
+        "visual_mode": bool(visual_mode),
     }
 
 
 def build_from_file(midi_path, output_path, project_name="MIDI Project",
-                    sound_limit=DEFAULT_SOUND_LIMIT):
+                    sound_limit=DEFAULT_SOUND_LIMIT, visual_mode=False):
     """Parse a MIDI file (including the clone-capacity pre-check) and build SB3."""
     from midi_parser import parse_midi
 
@@ -1138,7 +1276,7 @@ def build_from_file(midi_path, output_path, project_name="MIDI Project",
         )
     return build_sb3(
         midi, output_path, project_name=project_name,
-        sound_limit=sound_limit
+        sound_limit=sound_limit, visual_mode=visual_mode
     )
 
 
@@ -1150,6 +1288,11 @@ def main():
     )
     parser.add_argument("input", help="Input MIDI file")
     parser.add_argument("output", nargs="?", help="Output SB3 file")
+    parser.add_argument(
+        "-i", "--image", "--illustration", dest="image_mode",
+        action="store_true",
+        help="Add colorful moving note sprites and Pen drawing trails"
+    )
     parser.add_argument(
         "--sound", type=int, default=DEFAULT_SOUND_LIMIT,
         metavar="1-300",
@@ -1191,7 +1334,8 @@ def main():
 
     try:
         result = build_from_file(
-            input_path, output_path, sound_limit=args.sound
+            input_path, output_path, sound_limit=args.sound,
+            visual_mode=args.image_mode
         )
         print("[SUCCESS] SB3 generated")
         print(f"Output: {result['output']}")
@@ -1210,6 +1354,11 @@ def main():
         )
         print(f"Stage list items: {result['list_items']}")
         print(f"Tick groups: {result['tick_groups']}")
+        print(
+            "Visual mode: "
+            + ("enabled (80% sprites + Pen trails)" if result["visual_mode"]
+               else "disabled")
+        )
         for warning in result["warnings"]:
             print(f"[WARNING] {warning}")
         return 0
