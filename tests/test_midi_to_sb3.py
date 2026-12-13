@@ -121,12 +121,12 @@ class MidiBuilderTests(unittest.TestCase):
 
     def test_vol_43_and_below_are_removed_before_legacy_trimming(self):
         midi = make_midi([[
-            MIDIEvent(0, "volume", channel=0, value=115),
-            MIDIEvent(0, "expression", channel=0, value=123),
-            MIDIEvent(0, "note_on", channel=0, note=60, velocity=70),
-            MIDIEvent(0, "note_on", channel=0, note=61, velocity=71),
-            MIDIEvent(0, "note_on", channel=0, note=62, velocity=72),
-            MIDIEvent(0, "note_on", channel=0, note=63, velocity=73),
+            MIDIEvent(0, "volume", channel=0, value=127),
+            MIDIEvent(0, "expression", channel=0, value=127),
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=42),
+            MIDIEvent(0, "note_on", channel=0, note=61, velocity=43),
+            MIDIEvent(0, "note_on", channel=0, note=62, velocity=44),
+            MIDIEvent(0, "note_on", channel=0, note=63, velocity=45),
             MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
             MIDIEvent(96, "note_off", channel=0, note=61, velocity=0),
             MIDIEvent(96, "note_off", channel=0, note=62, velocity=0),
@@ -136,7 +136,7 @@ class MidiBuilderTests(unittest.TestCase):
         raw_notes = _midi_notes(midi)
         self.assertEqual(
             [_effective_note_volume(note) for note in raw_notes],
-            [42.39, 43.0, 43.6, 44.21],
+            [42.0, 43.0, 44.0, 45.0],
         )
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -150,16 +150,16 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertEqual(result["volume_filtered_notes"], 2)
         self.assertEqual(result["notes"], 1)
         self.assertEqual(result["removed_notes"], 3)
-        self.assertEqual(volume_values, [44.21])
+        self.assertEqual(volume_values, [45.0])
 
     def test_min_volume_can_be_overridden(self):
         midi = make_midi([[
-            MIDIEvent(0, "volume", channel=0, value=115),
-            MIDIEvent(0, "expression", channel=0, value=123),
-            MIDIEvent(0, "note_on", channel=0, note=60, velocity=70),
-            MIDIEvent(0, "note_on", channel=0, note=61, velocity=71),
-            MIDIEvent(0, "note_on", channel=0, note=62, velocity=72),
-            MIDIEvent(0, "note_on", channel=0, note=63, velocity=73),
+            MIDIEvent(0, "volume", channel=0, value=127),
+            MIDIEvent(0, "expression", channel=0, value=127),
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=42),
+            MIDIEvent(0, "note_on", channel=0, note=61, velocity=43),
+            MIDIEvent(0, "note_on", channel=0, note=62, velocity=44),
+            MIDIEvent(0, "note_on", channel=0, note=63, velocity=45),
             MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
             MIDIEvent(96, "note_off", channel=0, note=61, velocity=0),
             MIDIEvent(96, "note_off", channel=0, note=62, velocity=0),
@@ -176,7 +176,7 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertEqual(result["min_volume"], 42.5)
         self.assertEqual(result["volume_filtered_notes"], 1)
         self.assertEqual(result["notes"], 3)
-        self.assertEqual(volume_values, [43.0, 43.6, 44.21])
+        self.assertEqual(volume_values, [43.0, 44.0, 45.0])
 
     def test_velocity_and_controllers_become_note_volume(self):
         midi = make_midi([[
@@ -194,8 +194,30 @@ class MidiBuilderTests(unittest.TestCase):
 
         volume_values = project["targets"][0]["lists"]["list_Volume"][1]
         self.assertEqual(result["notes"], 1)
-        self.assertAlmostEqual(volume_values[0], 64 * 100 / 127, places=2)
+        self.assertEqual(volume_values[0], 64.0)
 
+    def test_note_volume_above_100_is_clamped_without_scaling_lower_values(self):
+        midi = make_midi([[
+            MIDIEvent(0, "volume", channel=0, value=127),
+            MIDIEvent(0, "expression", channel=0, value=127),
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=99),
+            MIDIEvent(0, "note_on", channel=0, note=61, velocity=100),
+            MIDIEvent(0, "note_on", channel=0, note=62, velocity=101),
+            MIDIEvent(0, "note_on", channel=0, note=63, velocity=127),
+            MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
+            MIDIEvent(96, "note_off", channel=0, note=61, velocity=0),
+            MIDIEvent(96, "note_off", channel=0, note=62, velocity=0),
+            MIDIEvent(96, "note_off", channel=0, note=63, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "volume_clamp.sb3")
+            build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        volume_values = project["targets"][0]["lists"]["list_Volume"][1]
+        self.assertEqual(volume_values, [99.0, 100.0, 100.0, 100.0])
 
 
     def test_gm_volume_defaults_and_cc121_reset_behavior(self):
