@@ -422,6 +422,92 @@ class MidiBuilderTests(unittest.TestCase):
             start_reporter["fields"]["VARIABLE"][0], "noteStartSeconds"
         )
 
+    def test_image_mode_adds_colorful_sprites_and_pen_trails(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
+            MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "visual_mode.sb3")
+            result = build_sb3(midi, output_path, visual_mode=True)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+                files = set(archive.namelist())
+
+        stage, worker = project["targets"]
+        blocks = worker["blocks"]
+        opcodes = {block["opcode"] for block in blocks.values()}
+
+        self.assertTrue(result["visual_mode"])
+        self.assertEqual(project["extensions"], ["music", "pen"])
+        self.assertEqual(worker["size"], 80)
+        self.assertTrue(worker["costumes"])
+        self.assertIn(worker["costumes"][0]["md5ext"], files)
+
+        self.assertTrue({
+            "looks_show", "motion_goto", "motion_pointindirection",
+            "looks_seteffectto", "pen_setPenColorParamTo", "pen_penDown",
+            "pen_clear", "motion_movesteps", "motion_ifonedgebounce",
+            "looks_changeeffectby",
+        }.issubset(opcodes))
+
+        def one(opcode):
+            found = [
+                (block_id, block)
+                for block_id, block in blocks.items()
+                if block["opcode"] == opcode
+            ]
+            self.assertEqual(len(found), 1, opcode)
+            return found[0]
+
+        _, clear_pen = one("pen_clear")
+        _, reset_timer = one("sensing_resettimer")
+        self.assertEqual(reset_timer["parent"], next(
+            block_id for block_id, block in blocks.items()
+            if block is clear_pen
+        ))
+
+        _, clone_hat = one("control_start_as_clone")
+        self.assertEqual(
+            blocks[clone_hat["next"]]["opcode"], "looks_show"
+        )
+        move_id, move = one("motion_movesteps")
+        self.assertEqual(move["inputs"]["STEPS"], [1, [4, "10"]])
+        bounce_id, bounce = one("motion_ifonedgebounce")
+        self.assertEqual(bounce["parent"], move_id)
+        change_id, change = one("looks_changeeffectby")
+        self.assertEqual(change["parent"], bounce_id)
+        self.assertEqual(change["fields"]["EFFECT"][0], "COLOR")
+
+        self.assertEqual(
+            stage["lists"]["list_VoiceNoteIndices"][1],
+            [1],
+        )
+        self.assertEqual(result["notes"], 1)
+
+    def test_default_mode_does_not_add_pen_visuals(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
+            MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "default_mode.sb3")
+            result = build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        worker = project["targets"][1]
+        opcodes = {
+            block["opcode"] for block in worker["blocks"].values()
+        }
+        self.assertFalse(result["visual_mode"])
+        self.assertEqual(project["extensions"], ["music"])
+        self.assertNotIn("pen_penDown", opcodes)
+        self.assertNotIn("motion_movesteps", opcodes)
+        self.assertEqual(worker["size"], 1)
+
     def test_voice_pool_is_empty_for_silent_midi(self):
         midi = make_midi([[
             MIDIEvent(0, "tempo", tempo=500000),
