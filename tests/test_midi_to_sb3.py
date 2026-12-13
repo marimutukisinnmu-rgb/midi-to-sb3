@@ -152,6 +152,32 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertEqual(result["removed_notes"], 3)
         self.assertEqual(volume_values, [44.21])
 
+    def test_min_volume_can_be_overridden(self):
+        midi = make_midi([[
+            MIDIEvent(0, "volume", channel=0, value=115),
+            MIDIEvent(0, "expression", channel=0, value=123),
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=70),
+            MIDIEvent(0, "note_on", channel=0, note=61, velocity=71),
+            MIDIEvent(0, "note_on", channel=0, note=62, velocity=72),
+            MIDIEvent(0, "note_on", channel=0, note=63, velocity=73),
+            MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
+            MIDIEvent(96, "note_off", channel=0, note=61, velocity=0),
+            MIDIEvent(96, "note_off", channel=0, note=62, velocity=0),
+            MIDIEvent(96, "note_off", channel=0, note=63, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "min_volume_override.sb3")
+            result = build_sb3(midi, output_path, min_volume=42.0)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        volume_values = project["targets"][0]["lists"]["list_Volume"][1]
+        self.assertEqual(result["min_volume"], 42.0)
+        self.assertEqual(result["volume_filtered_notes"], 1)
+        self.assertEqual(result["notes"], 3)
+        self.assertEqual(volume_values, [43.0, 43.6, 44.21])
+
     def test_velocity_and_controllers_become_note_volume(self):
         midi = make_midi([[
             MIDIEvent(0, "volume", channel=0, value=127),
