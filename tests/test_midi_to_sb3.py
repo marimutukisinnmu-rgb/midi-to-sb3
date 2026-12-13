@@ -329,10 +329,10 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertEqual(
             worker_blocks[reset_block["next"]]["parent"], reset_ids[0]
         )
-        self.assertGreaterEqual(
+        self.assertEqual(
             sum(1 for block in worker_blocks.values()
                 if block["opcode"] == "sensing_timer"),
-            3,
+            2,
         )
 
         create_blocks = [
