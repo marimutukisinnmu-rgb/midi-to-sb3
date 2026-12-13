@@ -620,7 +620,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     blocks[hide]["next"] = reset_timer
 
     init_voice_slot = add_variable_set(reset_timer, "voiceSlot", 1)
-    blocks[hide]["next"] = init_voice_slot
+    blocks[reset_timer]["next"] = init_voice_slot
     create_pool_call = add_procedure_call(
         init_voice_slot, "create persistent voice pool"
     )
@@ -655,7 +655,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     )
     blocks[create_clone]["inputs"]["CLONE_OPTION"] = [1, clone_menu]
     increment_voice = _add_block(
-        blocks, counter, "data_changevariableby", parent=create_repeat,
+        blocks, counter, "data_changevariableby", parent=create_clone,
         fields={"VARIABLE": ["voiceSlot", var_ids["voiceSlot"]]},
         inputs={"VALUE": _number_input(1)}
     )
@@ -838,7 +838,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         tempo_reporter, 4, "120"
     )
     play_volume = _add_block(
-        blocks, counter, "sound_setvolumeto", parent=play_definition
+        blocks, counter, "sound_setvolumeto", parent=play_tempo
     )
     volume_reporter = _add_variable_reporter(
         blocks, counter, var_ids["noteVolume"], "noteVolume", play_volume
@@ -847,7 +847,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         volume_reporter, 4, "100"
     )
     play_if_drum = _add_block(
-        blocks, counter, "control_if_else", parent=play_definition
+        blocks, counter, "control_if_else", parent=play_volume
     )
     is_drum_reporter = _add_variable_reporter(
         blocks, counter, var_ids["noteIsDrum"], "noteIsDrum", play_if_drum
