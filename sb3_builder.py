@@ -30,6 +30,7 @@ DEFAULT_EXPRESSION = 127
 MIN_MUSIC_TEMPO = 20.0
 MAX_MUSIC_TEMPO = 500.0
 DEFAULT_MIDI_TEMPO = 500000
+DEFAULT_MIDI_BPM = 120.0
 DEFAULT_SOUND_LIMIT = 30
 MAX_MUSIC_BEATS = 100.0
 
@@ -1133,6 +1134,8 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         notes, tick_to_seconds, NPS_WINDOW_SECONDS
     )
     original_note_count = len(notes)
+    tempo_ticks = [tick for tick, _, _ in tempo_points]
+    tempo_bpms = [bpm for _, _, bpm in tempo_points]
     # The Music extension has a hard concurrency ceiling. Its note block waits
     # for the note duration, while the audio release tail continues separately.
     polyphony_limit = min(sound_limit, MUSIC_CONCURRENCY_LIMIT)
@@ -1155,8 +1158,6 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
 
     rows = []
     duration_limited_notes = 0
-    tempo_ticks = [tick for tick, _, _ in tempo_points]
-    tempo_bpms = [bpm for _, _, bpm in tempo_points]
     for note in notes:
         start_seconds = tick_to_seconds(note.start)
         end_seconds = tick_to_seconds(note.end)
