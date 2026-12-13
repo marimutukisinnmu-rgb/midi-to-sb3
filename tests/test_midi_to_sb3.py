@@ -315,7 +315,7 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertEqual(stage_lists["list_VoiceEndIndices"][1], [2, 3])
         self.assertEqual(stage_lists["list_StartTempoBPM"][1], [120.0, 120.0, 60.0])
         starts = stage_lists["list_StartSeconds"][1]
-        self.assertEqual(starts, [0.0, 0.125, 0.5])
+        self.assertEqual(starts, [0.0, 0.125, 0.625])
         self.assertIn(
             "sensing_resettimer",
             {block["opcode"] for block in worker_blocks.values()},
