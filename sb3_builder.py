@@ -744,20 +744,6 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     wait_if = _add_block(
         blocks, counter, "control_if", parent=set_start_seconds
     )
-    start_seconds_reporter = _add_variable_reporter(
-        blocks, counter, var_ids["noteStartSeconds"],
-        "noteStartSeconds", wait_if
-    )
-    elapsed_timer = _add_block(
-        blocks, counter, "sensing_timer", parent=wait_if
-    )
-    remaining_time = _add_block(
-        blocks, counter, "operator_subtract", parent=wait_if
-    )
-    blocks[remaining_time]["inputs"] = {
-        "NUM1": _reporter_input(start_seconds_reporter, 4, "0"),
-        "NUM2": _reporter_input(elapsed_timer, 4, "0"),
-    }
     wait_condition = _add_block(
         blocks, counter, "operator_gt", parent=wait_if
     )
