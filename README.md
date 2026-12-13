@@ -2,7 +2,7 @@
 
 Convert Standard MIDI Files to Scratch 3.0 projects using the built-in Music extension.
 
-The generated project stores note data in Stage lists and uses a hidden worker sprite to create a persistent voice pool at startup. Each voice clone owns a preassigned queue of note indices and is reused for the entire project. The worker keeps only the current note index in a clone-local variable and reads pitch, duration, instrument, volume, drum status, tempo, and start time directly from Stage lists when those values are needed. This removes seven per-note variable-copy assignments. Notes are scheduled against the shared project timer using absolute start times to avoid cumulative per-voice wait drift; the clone count is bounded by the required simultaneous polyphony, not by the total note count.
+The generated project stores note data in Stage lists and uses a hidden worker sprite to create a persistent voice pool at startup. Each voice clone owns a preassigned queue of note indices and is reused for the entire project. The worker caches each note's fields in clone-local variables before entering timed waits or Music blocks, avoiding repeated list lookups while a timed block is being stepped. Playback uses a normal (non-warp) custom procedure because the Music note block yields while its sound plays; putting that timed block inside a warp procedure can cause the VM to retry it in a tight loop. The tempo, volume, and instrument setup blocks run synchronously immediately before the note block starts. Notes are scheduled against the shared project timer using absolute start times to avoid cumulative per-voice wait drift; the clone count is bounded by the required simultaneous polyphony, not by the total note count.
 
 ## Requirements
 
