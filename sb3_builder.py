@@ -317,20 +317,18 @@ def _note_priority(note, ticks_per_beat):
     """Higher values are more likely to remain in the mix."""
     duration_beats = max(0.0, (note.end - note.start) / ticks_per_beat)
     # Prefer keeping notes that will actually sound louder after CC7/CC11.
-    effective_level = (
-        int(note.velocity) * int(note.volume) ** 2 * int(note.expression) ** 2
-    )
+    effective_level = _effective_note_volume(note)
     # Duration breaks equal-loudness ties in favor of sustained parts.
     return (effective_level, min(duration_beats, 8.0))
 
 
 def _effective_note_volume(note):
-    """Return the rounded per-note Scratch volume percentage."""
-    return round(
+    """Return MIDI-scale effective volume, clamped to Scratch's 0–100 range."""
+    raw_volume = (
         int(note.velocity) * int(note.volume) ** 2 * int(note.expression) ** 2
-        * 100 / (127 ** 5),
-        2,
+        / (127 ** 4)
     )
+    return round(max(0.0, min(100.0, raw_volume)), 2)
 
 
 def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
