@@ -2,7 +2,7 @@
 
 Convert Standard MIDI Files to Scratch 3.0 projects using the built-in Music extension.
 
-The generated project stores note data in Stage lists and uses a hidden worker sprite to create a persistent voice pool at startup. Each voice clone owns a preassigned queue of notes and is reused for the entire project; the clone count is bounded by the required simultaneous polyphony, not by the total note count.
+The generated project stores note data in Stage lists and uses a hidden worker sprite to create a persistent voice pool at startup. Each voice clone owns a preassigned queue of notes and is reused for the entire project. Notes are scheduled against the shared project timer using absolute start times to avoid cumulative per-voice wait drift; the clone count is bounded by the required simultaneous polyphony, not by the total note count.
 
 ## Requirements
 
