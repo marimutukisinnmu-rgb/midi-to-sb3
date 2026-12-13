@@ -443,6 +443,10 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertEqual(project["extensions"], ["music", "pen"])
         self.assertEqual(worker["size"], 80)
         self.assertTrue(worker["costumes"])
+        self.assertEqual(
+            worker["costumes"][0]["assetId"],
+            "81f26205a533e64d83075c027551fc2e",
+        )
         self.assertIn(worker["costumes"][0]["md5ext"], files)
 
         self.assertTrue({

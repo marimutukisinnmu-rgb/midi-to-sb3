@@ -36,21 +36,7 @@ MAX_MUSIC_BEATS = 100.0
 # The colorful square-face costume copied from the user's reference SB3.
 # It is only included when the optional -i visual mode is enabled.
 VISUAL_COSTUME_SVG = (
-    b'<svg version="1.1" xmlns="http://www.w3.org/2000/svg" '
-    b'xmlns:xlink="http://www.w3.org/1999/xlink" width="43.125" '
-    b'height="42.125" viewBox="0,0,43.125,42.125">'
-    b'<g transform="translate(-218.4375,-158.9375)"><g stroke-miterlimit="10">'
-    b'<path d="M240,181v-1h1v1z" fill-opacity="0" fill="#ffffff" '
-    b'stroke="none" stroke-width="1"/>'
-    b'<path d="M219.4375,200.0625v-40.125h41.125v40.125z" '
-    b'fill="#9966ff" stroke="#000000" stroke-width="2"/>'
-    b'<path d="M249.8993,174.91753c0,-1.38071 1.11929,-2.5 2.5,-2.5'
-    b'c1.38071,0 2.5,1.11929 2.5,2.5c0,1.38071 -1.11929,2.5 -2.5,2.5z" '
-    b'fill="#000000" stroke="none" stroke-width="0.5"/>'
-    b'<path d="M250.2743,188.66753c0,-1.38071 1.11929,-2.5 2.5,-2.5'
-    b'c1.38071,0 2.5,1.11929 2.5,2.5c0,1.38071 -1.11929,2.5 -2.5,2.5z" '
-    b'fill="#000000" stroke="none" stroke-width="0.5"/>'
-    b'</g></g></svg>'
+    b'<svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="43.125" height="42.125" viewBox="0,0,43.125,42.125"><g transform="translate(-218.4375,-158.9375)"><g stroke-miterlimit="10"><path d="M240,181v-1h1v1z" fill-opacity="0" fill="#ffffff" stroke="none" stroke-width="1"/><path d="M219.4375,200.0625v-40.125h41.125v40.125z" fill="#9966ff" stroke="#000000" stroke-width="2"/><path d="M249.8993,174.91753c0,-1.38071 1.11929,-2.5 2.5,-2.5c1.38071,0 2.5,1.11929 2.5,2.5c0,1.38071 -1.11929,2.5 -2.5,2.5c-1.38071,0 -2.5,-1.11929 -2.5,-2.5z" fill="#000000" stroke="none" stroke-width="0.5"/><path d="M250.2743,188.66753c0,-1.38071 1.11929,-2.5 2.5,-2.5c1.38071,0 2.5,1.11929 2.5,2.5c0,1.38071 -1.11929,2.5 -2.5,2.5c-1.38071,0 -2.5,-1.11929 -2.5,-2.5z" fill="#000000" stroke="none" stroke-width="0.5"/></g></g></svg>'
 )
 
 
