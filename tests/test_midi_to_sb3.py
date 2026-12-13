@@ -288,6 +288,39 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertTrue(any("100-beat maximum" in w for w in result["warnings"]))
 
 
+    def test_minimum_music_beat_duration_is_included_in_polyphony_limit(self):
+        events = [MIDIEvent(0, "tempo", tempo=3000000)]
+        for index in range(31):
+            events.append(MIDIEvent(
+                index, "note_on", channel=0, note=40 + index, velocity=100
+            ))
+            events.append(MIDIEvent(
+                index + 1, "note_off", channel=0,
+                note=40 + index, velocity=0
+            ))
+        events.sort(key=lambda event: (
+            event.tick,
+            0 if event.type == "note_off" else 1,
+        ))
+        midi = make_midi(
+            [events], ticks_per_beat=96000, midi_format=0
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "minimum_beat_polyphony.sb3")
+            result = build_sb3(midi, output_path, visual_mode=True)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        self.assertLessEqual(
+            result["voice_pool_size"], MUSIC_CONCURRENCY_LIMIT
+        )
+        self.assertLessEqual(
+            result["max_polyphony"], MUSIC_CONCURRENCY_LIMIT
+        )
+        self.assertGreater(result["removed_notes"], 0)
+        self.assertEqual(project["extensions"], ["music", "pen"])
+
     def test_persistent_voice_pool_reuses_voices_and_preserves_tempo(self):
         midi = make_midi([[
             MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
