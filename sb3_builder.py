@@ -507,7 +507,8 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     """Build one manager sprite and a preallocated pool of persistent voices."""
     variable_names = [
         "voiceSlot", "voiceCursor", "voiceStartIndex", "voiceEndIndex",
-        "noteIndex",
+        "noteIndex", "noteDuration", "notePitch", "noteInstrument",
+        "noteVolume", "noteIsDrum", "noteTempo", "noteStartSeconds",
     ]
     # Sprite-local variables are copied into each clone, then remain local.
     variables = {
@@ -567,13 +568,6 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         blocks[block_id]["inputs"]["VALUE"] = _reporter_input(reporter)
         return block_id
 
-    def add_stage_value_reporter(parent_id, list_name):
-        """Read a note column using the current clone-local noteIndex."""
-        return _add_list_item_reporter(
-            blocks, counter, stage_lists[list_name][0], list_name,
-            var_ids["noteIndex"], "noteIndex", parent_id
-        )
-
     def add_variable_set(parent_id, variable_name, value):
         return _add_block(
             blocks, counter, "data_setvariableto", parent=parent_id,
@@ -581,7 +575,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
             inputs={"VALUE": _number_input(value)}
         )
 
-    def procedure_mutation(proccode):
+    def procedure_mutation(proccode, warp=True):
         return {
             "tagName": "mutation",
             "children": [],
@@ -589,7 +583,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
             "argumentids": "[]",
             "argumentnames": "[]",
             "argumentdefaults": "[]",
-            "warp": "true",
+            "warp": "true" if warp else "false",
         }
 
     def add_procedure_call(parent_id, proccode):
@@ -714,15 +708,36 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     }
     blocks[repeat_notes]["inputs"]["TIMES"] = _reporter_input(add_one, 4, "1")
 
-    # Fetch only the queue's note index. All other note columns are read
-    # directly by their consuming blocks, avoiding seven per-note variable
-    # assignments and the corresponding clone-local variables.
+    # Cache all note columns before any timed block. Scratch evaluates a
+    # timed block's input reporters on every scheduler step, so list lookups
+    # must not sit directly inside waits or the Music note block.
     set_note_index = add_set_from_list(
         repeat_notes, "noteIndex", "VoiceNoteIndices", "voiceCursor"
     )
+    set_duration = add_set_from_list(
+        set_note_index, "noteDuration", "DurationBeats", "noteIndex"
+    )
+    set_pitch = add_set_from_list(
+        set_duration, "notePitch", "Pitch", "noteIndex"
+    )
+    set_instrument = add_set_from_list(
+        set_pitch, "noteInstrument", "Instrument", "noteIndex"
+    )
+    set_volume = add_set_from_list(
+        set_instrument, "noteVolume", "Volume", "noteIndex"
+    )
+    set_is_drum = add_set_from_list(
+        set_volume, "noteIsDrum", "IsDrum", "noteIndex"
+    )
+    set_note_tempo = add_set_from_list(
+        set_is_drum, "noteTempo", "StartTempoBPM", "noteIndex"
+    )
+    set_start_seconds = add_set_from_list(
+        set_note_tempo, "noteStartSeconds", "StartSeconds", "noteIndex"
+    )
 
     wait_if = _add_block(
-        blocks, counter, "control_if", parent=set_note_index
+        blocks, counter, "control_if", parent=set_start_seconds
     )
     wait_condition = _add_block(
         blocks, counter, "operator_gt", parent=wait_if
@@ -730,8 +745,9 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     remaining_reporter = _add_block(
         blocks, counter, "operator_subtract", parent=wait_condition
     )
-    start_again = add_stage_value_reporter(
-        remaining_reporter, "StartSeconds"
+    start_again = _add_variable_reporter(
+        blocks, counter, var_ids["noteStartSeconds"],
+        "noteStartSeconds", remaining_reporter
     )
     elapsed_again = _add_block(
         blocks, counter, "sensing_timer", parent=remaining_reporter
@@ -751,8 +767,9 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     wait_duration = _add_block(
         blocks, counter, "operator_subtract", parent=wait_block
     )
-    start_wait = add_stage_value_reporter(
-        wait_duration, "StartSeconds"
+    start_wait = _add_variable_reporter(
+        blocks, counter, var_ids["noteStartSeconds"],
+        "noteStartSeconds", wait_duration
     )
     elapsed_wait = _add_block(
         blocks, counter, "sensing_timer", parent=wait_duration
@@ -773,7 +790,14 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         inputs={"VALUE": _number_input(1)}
     )
     for left, right in [
-        (set_note_index, wait_if),
+        (set_note_index, set_duration),
+        (set_duration, set_pitch),
+        (set_pitch, set_instrument),
+        (set_instrument, set_volume),
+        (set_volume, set_is_drum),
+        (set_is_drum, set_note_tempo),
+        (set_note_tempo, set_start_seconds),
+        (set_start_seconds, wait_if),
         (wait_if, play_call),
         (play_call, increment_cursor),
     ]:
@@ -785,8 +809,10 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     )
     blocks[repeat_notes]["next"] = delete_clone
 
-    # Warp procedure: tempo, volume and instrument are set atomically with
-    # respect to other voice scripts immediately before the note block starts.
+    # Use a normal procedure: Music note blocks yield while their sound plays.
+    # A warp procedure would busy-retry that timed block for up to 500 ms.
+    # The setup commands below are synchronous, so tempo/instrument are still
+    # applied immediately before the Music block starts without interleaving.
     play_definition = _add_block(
         blocks, counter, "procedures_definition",
         top_level=True, x=420, y=380
@@ -795,15 +821,17 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         blocks, counter, "procedures_prototype",
         parent=play_definition, shadow=True
     )
-    play_mutation = procedure_mutation("play current voice note")
+    play_mutation = procedure_mutation(
+        "play current voice note", warp=False
+    )
     blocks[play_definition]["inputs"]["custom_block"] = [1, play_prototype]
     blocks[play_prototype]["mutation"] = play_mutation
 
     play_tempo = _add_block(
         blocks, counter, "music_setTempo", parent=play_definition
     )
-    tempo_reporter = add_stage_value_reporter(
-        play_tempo, "StartTempoBPM"
+    tempo_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteTempo"], "noteTempo", play_tempo
     )
     blocks[play_tempo]["inputs"]["TEMPO"] = _reporter_input(
         tempo_reporter, 4, "120"
@@ -811,8 +839,8 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     play_volume = _add_block(
         blocks, counter, "sound_setvolumeto", parent=play_tempo
     )
-    volume_reporter = add_stage_value_reporter(
-        play_volume, "Volume"
+    volume_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteVolume"], "noteVolume", play_volume
     )
     blocks[play_volume]["inputs"]["VOLUME"] = _reporter_input(
         volume_reporter, 4, "100"
@@ -820,8 +848,8 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     play_if_drum = _add_block(
         blocks, counter, "control_if_else", parent=play_volume
     )
-    is_drum_reporter = add_stage_value_reporter(
-        play_if_drum, "IsDrum"
+    is_drum_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteIsDrum"], "noteIsDrum", play_if_drum
     )
     is_drum_condition = _add_block(
         blocks, counter, "operator_gt", parent=play_if_drum
@@ -835,9 +863,11 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     play_drum = _add_block(
         blocks, counter, "music_midiPlayDrumForBeats", parent=play_if_drum
     )
-    drum_pitch = add_stage_value_reporter(play_drum, "Pitch")
-    drum_duration = add_stage_value_reporter(
-        play_drum, "DurationBeats"
+    drum_pitch = _add_variable_reporter(
+        blocks, counter, var_ids["notePitch"], "notePitch", play_drum
+    )
+    drum_duration = _add_variable_reporter(
+        blocks, counter, var_ids["noteDuration"], "noteDuration", play_drum
     )
     blocks[play_drum]["inputs"] = {
         "DRUM": _reporter_input(drum_pitch, 4, "36"),
@@ -848,8 +878,9 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     set_instrument_clone = _add_block(
         blocks, counter, "music_midiSetInstrument", parent=play_if_drum
     )
-    instrument_reporter = add_stage_value_reporter(
-        set_instrument_clone, "Instrument"
+    instrument_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteInstrument"],
+        "noteInstrument", set_instrument_clone
     )
     blocks[set_instrument_clone]["inputs"]["INSTRUMENT"] = _reporter_input(
         instrument_reporter, 4, "1"
@@ -859,9 +890,11 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         parent=set_instrument_clone
     )
     blocks[set_instrument_clone]["next"] = play_note
-    pitch_reporter = add_stage_value_reporter(play_note, "Pitch")
-    duration_reporter = add_stage_value_reporter(
-        play_note, "DurationBeats"
+    pitch_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["notePitch"], "notePitch", play_note
+    )
+    duration_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteDuration"], "noteDuration", play_note
     )
     blocks[play_note]["inputs"] = {
         "NOTE": _reporter_input(pitch_reporter, 4, "60"),
