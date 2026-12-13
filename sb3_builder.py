@@ -784,7 +784,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     )
     blocks[wait_if]["inputs"]["SUBSTACK"] = [2, wait_block]
 
-    play_call = add_procedure_call(wait_if, "play current voice note")
+    play_call = add_procedure_call(repeat_notes, "play current voice note")
     increment_cursor = _add_block(
         blocks, counter, "data_changevariableby", parent=play_call,
         fields={"VARIABLE": ["voiceCursor", var_ids["voiceCursor"]]},
