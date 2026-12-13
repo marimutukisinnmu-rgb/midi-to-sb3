@@ -395,12 +395,7 @@ def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
 
 
 def _assign_voice_queues(note_rows):
-    """Assign every note to a persistent, non-overlapping voice queue.
-
-    A voice can be reused only after the previous Scratch Music note block has
-    finished its own duration wait. The release tail may continue in the audio
-    engine after that point, but it does not keep the Scratch script blocked.
-    """
+    """Assign notes to the smallest possible set of non-overlapping voices."""
     voice_queues = []
     active = []
     available = []
@@ -408,11 +403,10 @@ def _assign_voice_queues(note_rows):
     def playback_seconds(row):
         start_bpm = max(1.0, float(row[7]))
         beats = min(MAX_MUSIC_BEATS, max(0.001, float(row[1])))
-        return beats * 60.0 / start_bpm
+        return max(0.001, beats * 60.0 / start_bpm)
 
     for note_index, row in enumerate(note_rows, start=1):
         start_seconds = float(row[0])
-
         while active and active[0][0] <= start_seconds:
             _, slot = heapq.heappop(active)
             heapq.heappush(available, slot)
@@ -424,28 +418,14 @@ def _assign_voice_queues(note_rows):
             voice_queues.append([])
 
         voice_queues[slot].append(note_index)
-        end_seconds = start_seconds + playback_seconds(row)
-        heapq.heappush(active, (end_seconds, slot))
-
-    wait_before_seconds = [0.0] * len(note_rows)
-    for queue in voice_queues:
-        previous_end = 0.0
-        for note_index in queue:
-            row = note_rows[note_index - 1]
-            start_seconds = float(row[0])
-            wait_before_seconds[note_index - 1] = round(
-                max(0.0, start_seconds - previous_end), 9
-            )
-            previous_end = start_seconds + playback_seconds(row)
+        heapq.heappush(active,(start_seconds + playback_seconds(row),slot))
 
     if len(voice_queues) > MUSIC_CONCURRENCY_LIMIT:
         raise SB3BuildError(
             "Persistent voice allocation exceeded Scratch Music's "
             f"{MUSIC_CONCURRENCY_LIMIT}-voice limit."
         )
-
-    return voice_queues, wait_before_seconds
-
+    return voice_queues
 
 def _new_id(counter):
     counter[0] += 1
@@ -536,7 +516,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     variable_names = [
         "voiceSlot", "voiceCursor", "voiceStartIndex", "voiceEndIndex",
         "noteIndex", "noteDuration", "notePitch", "noteInstrument",
-        "noteVolume", "noteIsDrum", "noteTempo", "waitBeforeSeconds",
+        "noteVolume", "noteIsDrum", "noteTempo", "noteStartSeconds",
     ]
     # Sprite-local variables are copied into each clone, then remain local.
     variables = {
@@ -634,8 +614,12 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     blocks[flag]["next"] = set_tempo
     hide = _add_block(blocks, counter, "looks_hide", parent=set_tempo)
     blocks[set_tempo]["next"] = hide
+    reset_timer = _add_block(
+        blocks, counter, "sensing_resettimer", parent=hide
+    )
+    blocks[hide]["next"] = reset_timer
 
-    init_voice_slot = add_variable_set(hide, "voiceSlot", 1)
+    init_voice_slot = add_variable_set(reset_timer, "voiceSlot", 1)
     blocks[hide]["next"] = init_voice_slot
     create_pool_call = add_procedure_call(
         init_voice_slot, "create persistent voice pool"
@@ -753,38 +737,72 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     set_note_tempo = add_set_from_list(
         set_is_drum, "noteTempo", "StartTempoBPM", "noteIndex"
     )
-    set_wait = add_set_from_list(
-        set_note_tempo, "waitBeforeSeconds", "WaitBeforeSeconds", "noteIndex"
+    set_start_seconds = add_set_from_list(
+        set_note_tempo, "noteStartSeconds", "StartSeconds", "noteIndex"
     )
 
     wait_if = _add_block(
-        blocks, counter, "control_if", parent=set_wait
+        blocks, counter, "control_if", parent=set_start_seconds
     )
-    wait_reporter = _add_variable_reporter(
-        blocks, counter, var_ids["waitBeforeSeconds"],
-        "waitBeforeSeconds", wait_if
+    start_seconds_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteStartSeconds"],
+        "noteStartSeconds", wait_if
     )
+    elapsed_timer = _add_block(
+        blocks, counter, "sensing_timer", parent=wait_if
+    )
+    remaining_time = _add_block(
+        blocks, counter, "operator_subtract", parent=wait_if
+    )
+    blocks[remaining_time]["inputs"] = {
+        "NUM1": _reporter_input(start_seconds_reporter, 4, "0"),
+        "NUM2": _reporter_input(elapsed_timer, 4, "0"),
+    }
     wait_condition = _add_block(
         blocks, counter, "operator_gt", parent=wait_if
     )
+    remaining_reporter = _add_block(
+        blocks, counter, "operator_subtract", parent=wait_condition
+    )
+    start_again = _add_variable_reporter(
+        blocks, counter, var_ids["noteStartSeconds"],
+        "noteStartSeconds", remaining_reporter
+    )
+    elapsed_again = _add_block(
+        blocks, counter, "sensing_timer", parent=remaining_reporter
+    )
+    blocks[remaining_reporter]["inputs"] = {
+        "NUM1": _reporter_input(start_again, 4, "0"),
+        "NUM2": _reporter_input(elapsed_again, 4, "0"),
+    }
     blocks[wait_condition]["inputs"] = {
-        "OPERAND1": _reporter_input(wait_reporter, 4, "0"),
+        "OPERAND1": _reporter_input(remaining_reporter, 4, "0"),
         "OPERAND2": _number_input(0),
     }
     blocks[wait_if]["inputs"]["CONDITION"] = [2, wait_condition]
     wait_block = _add_block(
         blocks, counter, "control_wait", parent=wait_if
     )
-    wait_duration = _add_variable_reporter(
-        blocks, counter, var_ids["waitBeforeSeconds"],
-        "waitBeforeSeconds", wait_block
+    wait_duration = _add_block(
+        blocks, counter, "operator_subtract", parent=wait_block
     )
+    start_wait = _add_variable_reporter(
+        blocks, counter, var_ids["noteStartSeconds"],
+        "noteStartSeconds", wait_duration
+    )
+    elapsed_wait = _add_block(
+        blocks, counter, "sensing_timer", parent=wait_duration
+    )
+    blocks[wait_duration]["inputs"] = {
+        "NUM1": _reporter_input(start_wait, 4, "0"),
+        "NUM2": _reporter_input(elapsed_wait, 4, "0"),
+    }
     blocks[wait_block]["inputs"]["DURATION"] = _reporter_input(
         wait_duration, 4, "0"
     )
     blocks[wait_if]["inputs"]["SUBSTACK"] = [2, wait_block]
 
-    play_call = add_procedure_call(repeat_notes, "play current voice note")
+    play_call = add_procedure_call(wait_if, "play current voice note")
     increment_cursor = _add_block(
         blocks, counter, "data_changevariableby", parent=play_call,
         fields={"VARIABLE": ["voiceCursor", var_ids["voiceCursor"]]},
@@ -797,8 +815,8 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
         (set_instrument, set_volume),
         (set_volume, set_is_drum),
         (set_is_drum, set_note_tempo),
-        (set_note_tempo, set_wait),
-        (set_wait, wait_if),
+        (set_note_tempo, set_start_seconds),
+        (set_start_seconds, wait_if),
         (wait_if, play_call),
         (play_call, increment_cursor),
     ]:
@@ -906,7 +924,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
     return sprite, {f"{asset_id}.svg": svg}
 
 
-def _build_stage(note_rows, voice_queues, wait_before_seconds):
+def _build_stage(note_rows, voice_queues):
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" '
         'viewBox="0 0 1 1"><rect width="1" height="1" '
@@ -930,7 +948,7 @@ def _build_stage(note_rows, voice_queues, wait_before_seconds):
         "Volume": [row[5] for row in note_rows],
         "IsDrum": [row[6] for row in note_rows],
         "StartTempoBPM": [row[7] for row in note_rows],
-        "WaitBeforeSeconds": wait_before_seconds,
+        "StartSeconds": [row[0] for row in note_rows],
         "VoiceNoteIndices": voice_note_indices,
         "VoiceStartIndices": voice_start_indices,
         "VoiceEndIndices": voice_end_indices,
@@ -1050,11 +1068,11 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         ))
     rows.sort(key=lambda row: (row[0], row[4]))
 
-    voice_queues, wait_before_seconds = _assign_voice_queues(rows)
+    voice_queues = _assign_voice_queues(rows)
     voice_pool_size = len(voice_queues)
 
     stage, stage_lists, stage_assets = _build_stage(
-        rows, voice_queues, wait_before_seconds
+        rows, voice_queues
     )
     counter = [0]
     worker, worker_assets = _build_worker_sprite(
