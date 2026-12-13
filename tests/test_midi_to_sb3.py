@@ -316,9 +316,18 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertEqual(stage_lists["list_StartTempoBPM"][1], [120.0, 120.0, 60.0])
         starts = stage_lists["list_StartSeconds"][1]
         self.assertEqual(starts, [0.0, 0.125, 0.625])
-        self.assertIn(
-            "sensing_resettimer",
-            {block["opcode"] for block in worker_blocks.values()},
+        reset_ids = [
+            block_id for block_id, block in worker_blocks.items()
+            if block["opcode"] == "sensing_resettimer"
+        ]
+        self.assertEqual(len(reset_ids), 1)
+        reset_block = worker_blocks[reset_ids[0]]
+        self.assertEqual(
+            worker_blocks[reset_block["next"]]["fields"]["VARIABLE"][0],
+            "voiceSlot",
+        )
+        self.assertEqual(
+            worker_blocks[reset_block["next"]]["parent"], reset_ids[0]
         )
         self.assertGreaterEqual(
             sum(1 for block in worker_blocks.values()
