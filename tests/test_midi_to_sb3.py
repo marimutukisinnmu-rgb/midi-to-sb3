@@ -353,6 +353,54 @@ class MidiBuilderTests(unittest.TestCase):
             {block["opcode"] for block in worker_blocks.values()},
         )
 
+    def test_worker_reads_note_columns_directly_without_copy_variables(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
+            MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "direct_list_reads.sb3")
+            build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        worker = project["targets"][1]
+        variable_names = {
+            value[0] for value in worker["variables"].values()
+        }
+        self.assertEqual(
+            variable_names,
+            {
+                "voiceSlot", "voiceCursor", "voiceStartIndex",
+                "voiceEndIndex", "noteIndex",
+            },
+        )
+
+        blocks = worker["blocks"]
+        assigned_variables = {
+            block["fields"]["VARIABLE"][0]
+            for block in blocks.values()
+            if block["opcode"] == "data_setvariableto"
+        }
+        self.assertEqual(
+            assigned_variables,
+            {
+                "voiceSlot", "voiceCursor", "voiceStartIndex",
+                "voiceEndIndex", "noteIndex",
+            },
+        )
+
+        directly_read_columns = {
+            block["fields"]["LIST"][0]
+            for block in blocks.values()
+            if block["opcode"] == "data_itemoflist"
+        }
+        self.assertTrue({
+            "DurationBeats", "Pitch", "Instrument", "Volume",
+            "IsDrum", "StartTempoBPM", "StartSeconds",
+        }.issubset(directly_read_columns))
+
     def test_voice_pool_is_empty_for_silent_midi(self):
         midi = make_midi([[
             MIDIEvent(0, "tempo", tempo=500000),
