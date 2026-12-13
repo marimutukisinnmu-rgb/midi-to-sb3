@@ -323,7 +323,8 @@ def _note_priority(note, ticks_per_beat):
 
 
 def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
-                    nps_window_seconds=0.5, polyphony_limit=None):
+                    nps_window_seconds=0.5, polyphony_limit=None,
+                    tick_to_bpm=None):
     """Enforce both a sliding NPS window and simultaneous-note limit.
 
     A note is removed as a whole. On overload, the quietest note is discarded;
@@ -379,7 +380,16 @@ def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
 
         # Enforce simultaneous polyphony independently of the NPS limit.
         midi_duration = max(0.0, tick_to_seconds(note.end) - start_seconds)
-        active[index] = start_seconds + max(midi_duration, 0.001)
+        start_bpm = (
+            max(1.0, float(tick_to_bpm(note.start)))
+            if tick_to_bpm is not None else DEFAULT_MIDI_BPM
+        )
+        # Scratch Music clamps the duration in BEATS, not seconds. Convert
+        # its 0.001-beat minimum at the tempo sampled when this note starts.
+        minimum_playback_seconds = 0.001 * 60.0 / start_bpm
+        active[index] = start_seconds + max(
+            midi_duration, minimum_playback_seconds
+        )
         if len(active) > polyphony_limit:
             lowest_index = min(
                 active,
@@ -1126,10 +1136,17 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
     # The Music extension has a hard concurrency ceiling. Its note block waits
     # for the note duration, while the audio release tail continues separately.
     polyphony_limit = min(sound_limit, MUSIC_CONCURRENCY_LIMIT)
+    def tick_to_bpm(tick):
+        tempo_index = max(
+            0, bisect.bisect_right(tempo_ticks, int(tick)) - 1
+        )
+        return tempo_bpms[tempo_index]
+
     notes, removed_notes = _trim_polyphony(
         notes, sound_limit, midi.ticks_per_beat, tick_to_seconds,
         nps_window_seconds=NPS_WINDOW_SECONDS,
-        polyphony_limit=polyphony_limit
+        polyphony_limit=polyphony_limit,
+        tick_to_bpm=tick_to_bpm,
     )
     maximum = _max_polyphony(notes)
     nps_window_maximum = _max_notes_in_window(
@@ -1171,7 +1188,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
             int(note.start),
             effective_volume,
             int(note.channel == 9),
-            round(start_bpm, 6),
+            start_bpm,
         ))
     rows.sort(key=lambda row: (row[0], row[4]))
 
