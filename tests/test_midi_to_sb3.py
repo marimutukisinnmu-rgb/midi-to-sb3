@@ -288,5 +288,85 @@ class MidiBuilderTests(unittest.TestCase):
         self.assertTrue(any("100-beat maximum" in w for w in result["warnings"]))
 
 
+    def test_persistent_voice_pool_reuses_voices_and_preserves_tempo(self):
+        midi = make_midi([[
+            MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
+            MIDIEvent(24, "note_on", channel=0, note=64, velocity=100),
+            MIDIEvent(48, "note_off", channel=0, note=60, velocity=0),
+            MIDIEvent(72, "note_off", channel=0, note=64, velocity=0),
+            MIDIEvent(72, "tempo", tempo=1000000),
+            MIDIEvent(96, "note_on", channel=0, note=67, velocity=100),
+            MIDIEvent(144, "note_off", channel=0, note=67, velocity=0),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "voice_pool.sb3")
+            result = build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        stage_lists = project["targets"][0]["lists"]
+        worker_blocks = project["targets"][1]["blocks"]
+        self.assertEqual(result["notes"], 3)
+        self.assertEqual(result["voice_pool_size"], 2)
+        self.assertEqual(result["persistent_clones_created"], 2)
+        self.assertEqual(stage_lists["list_VoiceNoteIndices"][1], [1, 3, 2])
+        self.assertEqual(stage_lists["list_VoiceStartIndices"][1], [1, 3])
+        self.assertEqual(stage_lists["list_VoiceEndIndices"][1], [2, 3])
+        self.assertEqual(stage_lists["list_StartTempoBPM"][1], [120.0, 120.0, 60.0])
+        starts = stage_lists["list_StartSeconds"][1]
+        self.assertEqual(starts, [0.0, 0.125, 0.625])
+        reset_ids = [
+            block_id for block_id, block in worker_blocks.items()
+            if block["opcode"] == "sensing_resettimer"
+        ]
+        self.assertEqual(len(reset_ids), 1)
+        reset_block = worker_blocks[reset_ids[0]]
+        self.assertEqual(
+            worker_blocks[reset_block["next"]]["fields"]["VARIABLE"][0],
+            "voiceSlot",
+        )
+        self.assertEqual(
+            worker_blocks[reset_block["next"]]["parent"], reset_ids[0]
+        )
+        self.assertEqual(
+            sum(1 for block in worker_blocks.values()
+                if block["opcode"] == "sensing_timer"),
+            2,
+        )
+
+        create_blocks = [
+            block for block in worker_blocks.values()
+            if block["opcode"] == "control_create_clone_of"
+        ]
+        self.assertEqual(len(create_blocks), 1)
+        parent = worker_blocks[create_blocks[0]["parent"]]
+        self.assertEqual(parent["opcode"], "control_repeat")
+        repeat_input = parent["inputs"]["TIMES"]
+        self.assertEqual(repeat_input, [1, [4, "2"]])
+        self.assertIn(
+            "control_start_as_clone",
+            {block["opcode"] for block in worker_blocks.values()},
+        )
+        self.assertIn(
+            "control_delete_this_clone",
+            {block["opcode"] for block in worker_blocks.values()},
+        )
+
+    def test_voice_pool_is_empty_for_silent_midi(self):
+        midi = make_midi([[
+            MIDIEvent(0, "tempo", tempo=500000),
+        ]], midi_format=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "silent.sb3")
+            result = build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        self.assertEqual(result["voice_pool_size"], 0)
+        self.assertEqual(project["targets"][0]["lists"]["list_VoiceNoteIndices"][1], [])
+
+
 if __name__ == "__main__":
     unittest.main()

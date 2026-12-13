@@ -338,16 +338,20 @@ def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
         polyphony_limit = sound_limit
 
     kept = [True] * len(notes)
+    # Track the actual minimum playback interval in seconds. Scratch Music
+    # clamps a positive note duration to at least 0.001 beats, so two MIDI
+    # notes separated by an extremely small tick interval may still overlap
+    # in the generated project.
     active = {}
     recent = deque()
 
     for index, note in enumerate(notes):
         start_seconds = tick_to_seconds(note.start)
 
-        # Expire notes that are no longer sounding.
+        # Expire notes that have finished their Scratch Music wait interval.
         expired = [
-            active_index for active_index, active_note in active.items()
-            if active_note.end <= note.start
+            active_index for active_index, active_end in active.items()
+            if active_end <= start_seconds
         ]
         for active_index in expired:
             del active[active_index]
@@ -376,7 +380,8 @@ def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
             continue
 
         # Enforce simultaneous polyphony independently of the NPS limit.
-        active[index] = note
+        midi_duration = max(0.0, tick_to_seconds(note.end) - start_seconds)
+        active[index] = start_seconds + max(midi_duration, 0.001)
         if len(active) > polyphony_limit:
             lowest_index = min(
                 active,
@@ -387,6 +392,40 @@ def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
 
     trimmed = [note for index, note in enumerate(notes) if kept[index]]
     return trimmed, len(notes) - len(trimmed)
+
+
+def _assign_voice_queues(note_rows):
+    """Assign notes to the smallest possible set of non-overlapping voices."""
+    voice_queues = []
+    active = []
+    available = []
+
+    def playback_seconds(row):
+        start_bpm = max(1.0, float(row[7]))
+        beats = min(MAX_MUSIC_BEATS, max(0.001, float(row[1])))
+        return max(0.001, beats * 60.0 / start_bpm)
+
+    for note_index, row in enumerate(note_rows, start=1):
+        start_seconds = float(row[0])
+        while active and active[0][0] <= start_seconds:
+            _, slot = heapq.heappop(active)
+            heapq.heappush(available, slot)
+
+        if available:
+            slot = heapq.heappop(available)
+        else:
+            slot = len(voice_queues)
+            voice_queues.append([])
+
+        voice_queues[slot].append(note_index)
+        heapq.heappush(active,(start_seconds + playback_seconds(row),slot))
+
+    if len(voice_queues) > MUSIC_CONCURRENCY_LIMIT:
+        raise SB3BuildError(
+            "Persistent voice allocation exceeded Scratch Music's "
+            f"{MUSIC_CONCURRENCY_LIMIT}-voice limit."
+        )
+    return voice_queues
 
 def _new_id(counter):
     counter[0] += 1
@@ -472,15 +511,14 @@ def _link(blocks, previous_id, next_id):
         blocks[previous_id]["next"] = next_id
 
 
-def _build_worker_sprite(stage_lists, counter, layer_order=1):
-    """Build a hidden manager and a warp custom block that spawns one tick batch."""
-    sprite_id = "worker-sprite"
+def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1):
+    """Build one manager sprite and a preallocated pool of persistent voices."""
     variable_names = [
-        "index", "groupIndex", "previousStart", "groupStart",
-        "groupEndIndex", "noteDuration", "notePitch", "noteInstrument",
-        "noteVolume", "noteIsDrum",
+        "voiceSlot", "voiceCursor", "voiceStartIndex", "voiceEndIndex",
+        "noteIndex", "noteDuration", "notePitch", "noteInstrument",
+        "noteVolume", "noteIsDrum", "noteTempo", "noteStartSeconds",
     ]
-    # These are sprite-local variables, not Stage cloud variables.
+    # Sprite-local variables are copied into each clone, then remain local.
     variables = {
         f"var_{name}": [name, 0]
         for name in variable_names
@@ -505,7 +543,7 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
 
     sprite = {
         "isStage": False,
-        "name": "Note Worker",
+        "name": "Persistent Voice Pool",
         "variables": variables,
         "lists": {},
         "broadcasts": {},
@@ -538,7 +576,33 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
         blocks[block_id]["inputs"]["VALUE"] = _reporter_input(reporter)
         return block_id
 
-    # The manager waits once per tick group, then invokes the warp batch block.
+    def add_variable_set(parent_id, variable_name, value):
+        return _add_block(
+            blocks, counter, "data_setvariableto", parent=parent_id,
+            fields={"VARIABLE": [variable_name, var_ids[variable_name]]},
+            inputs={"VALUE": _number_input(value)}
+        )
+
+    def procedure_mutation(proccode):
+        return {
+            "tagName": "mutation",
+            "children": [],
+            "proccode": proccode,
+            "argumentids": "[]",
+            "argumentnames": "[]",
+            "argumentdefaults": "[]",
+            "warp": "true",
+        }
+
+    def add_procedure_call(parent_id, proccode):
+        block_id = _add_block(
+            blocks, counter, "procedures_call", parent=parent_id
+        )
+        blocks[block_id]["mutation"] = procedure_mutation(proccode)
+        return block_id
+
+    # Manager: set a known initial tempo, hide, then create exactly one clone
+    # for each voice queue. Each clone captures its own voiceSlot value.
     flag = _add_block(
         blocks, counter, "event_whenflagclicked",
         top_level=True, x=40, y=40
@@ -550,243 +614,243 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
     blocks[flag]["next"] = set_tempo
     hide = _add_block(blocks, counter, "looks_hide", parent=set_tempo)
     blocks[set_tempo]["next"] = hide
+    reset_timer = _add_block(
+        blocks, counter, "sensing_resettimer", parent=hide
+    )
+    blocks[hide]["next"] = reset_timer
 
-    init_group = _add_block(
-        blocks, counter, "data_setvariableto", parent=hide,
-        fields={"VARIABLE": ["groupIndex", var_ids["groupIndex"]]},
-        inputs={"VALUE": _number_input(1)}
+    init_voice_slot = add_variable_set(reset_timer, "voiceSlot", 1)
+    blocks[reset_timer]["next"] = init_voice_slot
+    create_pool_call = add_procedure_call(
+        init_voice_slot, "create persistent voice pool"
     )
-    blocks[hide]["next"] = init_group
+    blocks[init_voice_slot]["next"] = create_pool_call
 
-    init_note = _add_block(
-        blocks, counter, "data_setvariableto", parent=init_group,
-        fields={"VARIABLE": ["index", var_ids["index"]]},
-        inputs={"VALUE": _number_input(1)}
-    )
-    blocks[init_group]["next"] = init_note
-
-    init_previous = _add_block(
-        blocks, counter, "data_setvariableto", parent=init_note,
-        fields={"VARIABLE": ["previousStart", var_ids["previousStart"]]},
-        inputs={"VALUE": _number_input(0)}
-    )
-    blocks[init_note]["next"] = init_previous
-
-    repeat_groups = _add_block(
-        blocks, counter, "control_repeat", parent=init_previous
-    )
-    blocks[init_previous]["next"] = repeat_groups
-    group_length = _add_list_length_reporter(
-        blocks, counter, stage_lists["TimelineSeconds"][0],
-        "TimelineSeconds", repeat_groups
-    )
-    blocks[repeat_groups]["inputs"]["TIMES"] = _reporter_input(
-        group_length, 6, "0"
-    )
-
-    group_start = add_set_from_list(
-        repeat_groups, "groupStart", "TimelineSeconds", "groupIndex"
-    )
-    wait_block = _add_block(
-        blocks, counter, "control_wait", parent=repeat_groups
-    )
-    wait_difference = _add_subtract_reporter(
-        blocks, counter,
-        var_ids["groupStart"], "groupStart",
-        var_ids["previousStart"], "previousStart",
-        wait_block
-    )
-    blocks[wait_block]["inputs"]["DURATION"] = _reporter_input(
-        wait_difference, 4, "0"
-    )
-    group_end = add_set_from_list(
-        repeat_groups, "groupEndIndex", "TimelineEndIndices", "groupIndex"
-    )
-
-    # Apply the effective (20-500 BPM clamped) tempo before starting notes
-    # at this same MIDI tick.
-    apply_tempo = _add_block(
-        blocks, counter, "music_setTempo", parent=repeat_groups
-    )
-    tempo_reporter = _add_list_item_reporter(
-        blocks, counter, stage_lists["TimelineTempoBPM"][0],
-        "TimelineTempoBPM", var_ids["groupIndex"], "groupIndex",
-        apply_tempo
-    )
-    blocks[apply_tempo]["inputs"]["TEMPO"] = _reporter_input(
-        tempo_reporter, 4, "120"
-    )
-
-    call_batch = _add_block(
-        blocks, counter, "procedures_call"
-    )
-    blocks[call_batch]["mutation"] = {
-        "tagName": "mutation",
-        "children": [],
-        "proccode": "spawn current tick notes",
-        "argumentids": "[]",
-        "argumentnames": "[]",
-        "argumentdefaults": "[]",
-        "warp": "true",
-    }
-
-    # Tempo-only timeline points have end index 0 and must not spawn clones.
-    has_notes = _add_block(
-        blocks, counter, "operator_gt", parent=repeat_groups
-    )
-    end_index_reporter = _add_variable_reporter(
-        blocks, counter, var_ids["groupEndIndex"], "groupEndIndex", has_notes
-    )
-    blocks[has_notes]["inputs"] = {
-        "OPERAND1": _reporter_input(end_index_reporter, 4, "0"),
-        "OPERAND2": _number_input(0),
-    }
-    spawn_if = _add_block(
-        blocks, counter, "control_if", parent=repeat_groups
-    )
-    # Scratch boolean inputs use type 2 with a reporter block ID only.
-    blocks[spawn_if]["inputs"]["CONDITION"] = [2, has_notes]
-    blocks[spawn_if]["inputs"]["SUBSTACK"] = [2, call_batch]
-    blocks[call_batch]["parent"] = spawn_if
-
-    update_previous = _add_block(
-        blocks, counter, "data_setvariableto", parent=repeat_groups,
-        fields={"VARIABLE": ["previousStart", var_ids["previousStart"]]}
-    )
-    previous_reporter = _add_variable_reporter(
-        blocks, counter, var_ids["groupStart"], "groupStart", update_previous
-    )
-    blocks[update_previous]["inputs"]["VALUE"] = _reporter_input(previous_reporter)
-    increment_group = _add_block(
-        blocks, counter, "data_changevariableby", parent=repeat_groups,
-        fields={"VARIABLE": ["groupIndex", var_ids["groupIndex"]]},
-        inputs={"VALUE": _number_input(1)}
-    )
-
-    group_body = [
-        group_start, wait_block, group_end, apply_tempo, spawn_if,
-        update_previous, increment_group,
-    ]
-    for left, right in zip(group_body, group_body[1:]):
-        _link(blocks, left, right)
-    blocks[repeat_groups]["inputs"]["SUBSTACK"] = [2, group_body[0]]
-
-    # Define a warp custom block. It creates every note clone belonging to
-    # the current tick group before yielding back to the normal scheduler.
-    definition = _add_block(
+    # Warp procedure: creation is completed before the manager yields.
+    create_definition = _add_block(
         blocks, counter, "procedures_definition",
         top_level=True, x=420, y=40
     )
-    prototype = _add_block(
+    create_prototype = _add_block(
         blocks, counter, "procedures_prototype",
-        parent=definition, shadow=True
+        parent=create_definition, shadow=True
     )
-    procedure_mutation = {
-        "tagName": "mutation",
-        "children": [],
-        "proccode": "spawn current tick notes",
-        "argumentids": "[]",
-        "argumentnames": "[]",
-        "argumentdefaults": "[]",
-        "warp": "true",
-    }
-    blocks[definition]["inputs"]["custom_block"] = [1, prototype]
-    blocks[prototype]["mutation"] = procedure_mutation
+    create_mutation = procedure_mutation("create persistent voice pool")
+    blocks[create_definition]["inputs"]["custom_block"] = [1, create_prototype]
+    blocks[create_prototype]["mutation"] = create_mutation
 
-    repeat_notes = _add_block(
-        blocks, counter, "control_repeat", parent=definition
+    create_repeat = _add_block(
+        blocks, counter, "control_repeat", parent=create_definition,
+        inputs={"TIMES": _number_input(voice_count)}
     )
-    blocks[definition]["next"] = repeat_notes
-
-    # Repeat (groupEndIndex - index + 1) times.
-    subtract_count = _add_block(
-        blocks, counter, "operator_subtract", parent=repeat_notes
-    )
-    group_end_reporter = _add_variable_reporter(
-        blocks, counter, var_ids["groupEndIndex"], "groupEndIndex",
-        subtract_count
-    )
-    index_reporter = _add_variable_reporter(
-        blocks, counter, var_ids["index"], "index", subtract_count
-    )
-    blocks[subtract_count]["inputs"] = {
-        "NUM1": _reporter_input(group_end_reporter, 4, "1"),
-        "NUM2": _reporter_input(index_reporter, 4, "1"),
-    }
-    add_one = _add_block(
-        blocks, counter, "operator_add", parent=repeat_notes
-    )
-    subtract_reporter = subtract_count
-    blocks[add_one]["inputs"] = {
-        "NUM1": _reporter_input(subtract_reporter, 4, "0"),
-        "NUM2": _number_input(1),
-    }
-    blocks[repeat_notes]["inputs"]["TIMES"] = _reporter_input(add_one, 4, "1")
-
-    set_duration = add_set_from_list(
-        repeat_notes, "noteDuration", "DurationBeats", "index"
-    )
-    set_pitch = add_set_from_list(
-        repeat_notes, "notePitch", "Pitch", "index"
-    )
-    set_instrument = add_set_from_list(
-        repeat_notes, "noteInstrument", "Instrument", "index"
-    )
-    set_volume = add_set_from_list(
-        repeat_notes, "noteVolume", "Volume", "index"
-    )
-    set_is_drum = add_set_from_list(
-        repeat_notes, "noteIsDrum", "IsDrum", "index"
-    )
+    blocks[create_definition]["next"] = create_repeat
     create_clone = _add_block(
-        blocks, counter, "control_create_clone_of", parent=repeat_notes
+        blocks, counter, "control_create_clone_of", parent=create_repeat
     )
-    menu_id = _add_block(
+    clone_menu = _add_block(
         blocks, counter, "control_create_clone_of_menu",
         parent=create_clone,
         fields={"CLONE_OPTION": ["_myself_", None]},
         shadow=True
     )
-    blocks[create_clone]["inputs"]["CLONE_OPTION"] = [1, menu_id]
-    increment_note = _add_block(
-        blocks, counter, "data_changevariableby", parent=repeat_notes,
-        fields={"VARIABLE": ["index", var_ids["index"]]},
+    blocks[create_clone]["inputs"]["CLONE_OPTION"] = [1, clone_menu]
+    increment_voice = _add_block(
+        blocks, counter, "data_changevariableby", parent=create_clone,
+        fields={"VARIABLE": ["voiceSlot", var_ids["voiceSlot"]]},
         inputs={"VALUE": _number_input(1)}
     )
+    _link(blocks, create_clone, increment_voice)
+    blocks[create_repeat]["inputs"]["SUBSTACK"] = [2, create_clone]
 
-    procedure_body = [
-        set_duration, set_pitch, set_instrument, set_volume,
-        set_is_drum, create_clone, increment_note,
-    ]
-    for left, right in zip(procedure_body, procedure_body[1:]):
-        _link(blocks, left, right)
-    blocks[repeat_notes]["inputs"]["SUBSTACK"] = [2, procedure_body[0]]
-
-    # Each clone inherits the manager's note variables and plays one note.
+    # Each persistent clone processes its own note-index queue in order.
     clone_hat = _add_block(
         blocks, counter, "control_start_as_clone",
         top_level=True, x=800, y=40
     )
-    set_volume_clone = _add_block(
-        blocks, counter, "sound_setvolumeto", parent=clone_hat
+    set_start_index = add_set_from_list(
+        clone_hat, "voiceStartIndex", "VoiceStartIndices", "voiceSlot"
     )
-    blocks[clone_hat]["next"] = set_volume_clone
+    blocks[clone_hat]["next"] = set_start_index
+    set_end_index = add_set_from_list(
+        set_start_index, "voiceEndIndex", "VoiceEndIndices", "voiceSlot"
+    )
+    blocks[set_start_index]["next"] = set_end_index
+    set_cursor = _add_block(
+        blocks, counter, "data_setvariableto", parent=set_end_index,
+        fields={"VARIABLE": ["voiceCursor", var_ids["voiceCursor"]]}
+    )
+    cursor_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["voiceStartIndex"], "voiceStartIndex",
+        set_cursor
+    )
+    blocks[set_cursor]["inputs"]["VALUE"] = _reporter_input(cursor_reporter)
+    blocks[set_end_index]["next"] = set_cursor
+
+    repeat_notes = _add_block(
+        blocks, counter, "control_repeat", parent=set_cursor
+    )
+    blocks[set_cursor]["next"] = repeat_notes
+
+    # Repeat (voiceEndIndex - voiceStartIndex + 1) times.
+    subtract_count = _add_block(
+        blocks, counter, "operator_subtract", parent=repeat_notes
+    )
+    end_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["voiceEndIndex"], "voiceEndIndex",
+        subtract_count
+    )
+    start_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["voiceStartIndex"], "voiceStartIndex",
+        subtract_count
+    )
+    blocks[subtract_count]["inputs"] = {
+        "NUM1": _reporter_input(end_reporter, 4, "1"),
+        "NUM2": _reporter_input(start_reporter, 4, "1"),
+    }
+    add_one = _add_block(
+        blocks, counter, "operator_add", parent=repeat_notes
+    )
+    blocks[add_one]["inputs"] = {
+        "NUM1": _reporter_input(subtract_count, 4, "0"),
+        "NUM2": _number_input(1),
+    }
+    blocks[repeat_notes]["inputs"]["TIMES"] = _reporter_input(add_one, 4, "1")
+
+    set_note_index = add_set_from_list(
+        repeat_notes, "noteIndex", "VoiceNoteIndices", "voiceCursor"
+    )
+    set_duration = add_set_from_list(
+        set_note_index, "noteDuration", "DurationBeats", "noteIndex"
+    )
+    set_pitch = add_set_from_list(
+        set_duration, "notePitch", "Pitch", "noteIndex"
+    )
+    set_instrument = add_set_from_list(
+        set_pitch, "noteInstrument", "Instrument", "noteIndex"
+    )
+    set_volume = add_set_from_list(
+        set_instrument, "noteVolume", "Volume", "noteIndex"
+    )
+    set_is_drum = add_set_from_list(
+        set_volume, "noteIsDrum", "IsDrum", "noteIndex"
+    )
+    set_note_tempo = add_set_from_list(
+        set_is_drum, "noteTempo", "StartTempoBPM", "noteIndex"
+    )
+    set_start_seconds = add_set_from_list(
+        set_note_tempo, "noteStartSeconds", "StartSeconds", "noteIndex"
+    )
+
+    wait_if = _add_block(
+        blocks, counter, "control_if", parent=set_start_seconds
+    )
+    wait_condition = _add_block(
+        blocks, counter, "operator_gt", parent=wait_if
+    )
+    remaining_reporter = _add_block(
+        blocks, counter, "operator_subtract", parent=wait_condition
+    )
+    start_again = _add_variable_reporter(
+        blocks, counter, var_ids["noteStartSeconds"],
+        "noteStartSeconds", remaining_reporter
+    )
+    elapsed_again = _add_block(
+        blocks, counter, "sensing_timer", parent=remaining_reporter
+    )
+    blocks[remaining_reporter]["inputs"] = {
+        "NUM1": _reporter_input(start_again, 4, "0"),
+        "NUM2": _reporter_input(elapsed_again, 4, "0"),
+    }
+    blocks[wait_condition]["inputs"] = {
+        "OPERAND1": _reporter_input(remaining_reporter, 4, "0"),
+        "OPERAND2": _number_input(0),
+    }
+    blocks[wait_if]["inputs"]["CONDITION"] = [2, wait_condition]
+    wait_block = _add_block(
+        blocks, counter, "control_wait", parent=wait_if
+    )
+    wait_duration = _add_block(
+        blocks, counter, "operator_subtract", parent=wait_block
+    )
+    start_wait = _add_variable_reporter(
+        blocks, counter, var_ids["noteStartSeconds"],
+        "noteStartSeconds", wait_duration
+    )
+    elapsed_wait = _add_block(
+        blocks, counter, "sensing_timer", parent=wait_duration
+    )
+    blocks[wait_duration]["inputs"] = {
+        "NUM1": _reporter_input(start_wait, 4, "0"),
+        "NUM2": _reporter_input(elapsed_wait, 4, "0"),
+    }
+    blocks[wait_block]["inputs"]["DURATION"] = _reporter_input(
+        wait_duration, 4, "0"
+    )
+    blocks[wait_if]["inputs"]["SUBSTACK"] = [2, wait_block]
+
+    play_call = add_procedure_call(wait_if, "play current voice note")
+    increment_cursor = _add_block(
+        blocks, counter, "data_changevariableby", parent=play_call,
+        fields={"VARIABLE": ["voiceCursor", var_ids["voiceCursor"]]},
+        inputs={"VALUE": _number_input(1)}
+    )
+    for left, right in [
+        (set_note_index, set_duration),
+        (set_duration, set_pitch),
+        (set_pitch, set_instrument),
+        (set_instrument, set_volume),
+        (set_volume, set_is_drum),
+        (set_is_drum, set_note_tempo),
+        (set_note_tempo, set_start_seconds),
+        (set_start_seconds, wait_if),
+        (wait_if, play_call),
+        (play_call, increment_cursor),
+    ]:
+        _link(blocks, left, right)
+    blocks[repeat_notes]["inputs"]["SUBSTACK"] = [2, set_note_index]
+
+    delete_clone = _add_block(
+        blocks, counter, "control_delete_this_clone", parent=repeat_notes
+    )
+    blocks[repeat_notes]["next"] = delete_clone
+
+    # Warp procedure: tempo, volume and instrument are set atomically with
+    # respect to other voice scripts immediately before the note block starts.
+    play_definition = _add_block(
+        blocks, counter, "procedures_definition",
+        top_level=True, x=420, y=380
+    )
+    play_prototype = _add_block(
+        blocks, counter, "procedures_prototype",
+        parent=play_definition, shadow=True
+    )
+    play_mutation = procedure_mutation("play current voice note")
+    blocks[play_definition]["inputs"]["custom_block"] = [1, play_prototype]
+    blocks[play_prototype]["mutation"] = play_mutation
+
+    play_tempo = _add_block(
+        blocks, counter, "music_setTempo", parent=play_definition
+    )
+    tempo_reporter = _add_variable_reporter(
+        blocks, counter, var_ids["noteTempo"], "noteTempo", play_tempo
+    )
+    blocks[play_tempo]["inputs"]["TEMPO"] = _reporter_input(
+        tempo_reporter, 4, "120"
+    )
+    play_volume = _add_block(
+        blocks, counter, "sound_setvolumeto", parent=play_tempo
+    )
     volume_reporter = _add_variable_reporter(
-        blocks, counter, var_ids["noteVolume"], "noteVolume",
-        set_volume_clone
+        blocks, counter, var_ids["noteVolume"], "noteVolume", play_volume
     )
-    blocks[set_volume_clone]["inputs"]["VOLUME"] = _reporter_input(
+    blocks[play_volume]["inputs"]["VOLUME"] = _reporter_input(
         volume_reporter, 4, "100"
     )
-
     play_if_drum = _add_block(
-        blocks, counter, "control_if_else", parent=set_volume_clone
+        blocks, counter, "control_if_else", parent=play_volume
     )
-    blocks[set_volume_clone]["next"] = play_if_drum
-
     is_drum_reporter = _add_variable_reporter(
-        blocks, counter, var_ids["noteIsDrum"], "noteIsDrum",
-        play_if_drum
+        blocks, counter, var_ids["noteIsDrum"], "noteIsDrum", play_if_drum
     )
     is_drum_condition = _add_block(
         blocks, counter, "operator_gt", parent=play_if_drum
@@ -797,19 +861,18 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
     }
     blocks[play_if_drum]["inputs"]["CONDITION"] = [2, is_drum_condition]
 
-    # MIDI channel 10 (zero-based channel 9) uses Scratch's GM drum mapper.
     play_drum = _add_block(
         blocks, counter, "music_midiPlayDrumForBeats", parent=play_if_drum
     )
-    drum_pitch_reporter = _add_variable_reporter(
+    drum_pitch = _add_variable_reporter(
         blocks, counter, var_ids["notePitch"], "notePitch", play_drum
     )
-    drum_duration_reporter = _add_variable_reporter(
+    drum_duration = _add_variable_reporter(
         blocks, counter, var_ids["noteDuration"], "noteDuration", play_drum
     )
     blocks[play_drum]["inputs"] = {
-        "DRUM": _reporter_input(drum_pitch_reporter, 4, "36"),
-        "BEATS": _reporter_input(drum_duration_reporter, 4, "0.25"),
+        "DRUM": _reporter_input(drum_pitch, 4, "36"),
+        "BEATS": _reporter_input(drum_duration, 4, "0.25"),
     }
     blocks[play_if_drum]["inputs"]["SUBSTACK"] = [2, play_drum]
 
@@ -823,9 +886,9 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
     blocks[set_instrument_clone]["inputs"]["INSTRUMENT"] = _reporter_input(
         instrument_reporter, 4, "1"
     )
-
     play_note = _add_block(
-        blocks, counter, "music_playNoteForBeats", parent=set_instrument_clone
+        blocks, counter, "music_playNoteForBeats",
+        parent=set_instrument_clone
     )
     blocks[set_instrument_clone]["next"] = play_note
     pitch_reporter = _add_variable_reporter(
@@ -840,14 +903,14 @@ def _build_worker_sprite(stage_lists, counter, layer_order=1):
     }
     blocks[play_if_drum]["inputs"]["SUBSTACK2"] = [2, set_instrument_clone]
 
-    delete_clone = _add_block(
-        blocks, counter, "control_delete_this_clone", parent=play_if_drum
-    )
-    blocks[play_if_drum]["next"] = delete_clone
+    blocks[play_definition]["next"] = play_tempo
+    blocks[play_tempo]["next"] = play_volume
+    blocks[play_volume]["next"] = play_if_drum
 
     return sprite, {f"{asset_id}.svg": svg}
 
-def _build_stage(note_rows, tempo_points):
+
+def _build_stage(note_rows, voice_queues):
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" '
         'viewBox="0 0 1 1"><rect width="1" height="1" '
@@ -855,43 +918,26 @@ def _build_stage(note_rows, tempo_points):
     ).encode("utf-8")
     asset_id = hashlib.md5(svg).hexdigest()
 
-    # Build one ordered timeline containing both tempo changes and note batches.
     note_rows = sorted(note_rows, key=lambda row: (row[0], row[4]))
-    notes_by_tick = defaultdict(list)
-    for note_index, row in enumerate(note_rows, start=1):
-        notes_by_tick[row[4]].append((note_index, row))
+    voice_note_indices = []
+    voice_start_indices = []
+    voice_end_indices = []
+    for queue in voice_queues:
+        voice_start_indices.append(len(voice_note_indices) + 1)
+        voice_note_indices.extend(queue)
+        voice_end_indices.append(len(voice_note_indices))
 
-    tempo_by_tick = {tick: bpm for tick, _, bpm in tempo_points}
-    timeline_ticks = sorted(set(notes_by_tick) | set(tempo_by_tick))
-
-    timeline_seconds = []
-    timeline_tempo_bpm = []
-    timeline_end_indices = []
-    seconds_by_tick = {
-        int(tick): seconds for tick, seconds, _ in tempo_points
-    }
-    current_bpm = 120.0
-
-    for tick in timeline_ticks:
-        if tick in tempo_by_tick:
-            current_bpm = tempo_by_tick[tick]
-        timeline_seconds.append(seconds_by_tick[tick])
-        timeline_tempo_bpm.append(round(current_bpm, 6))
-        if tick in notes_by_tick:
-            timeline_end_indices.append(notes_by_tick[tick][-1][0])
-        else:
-            timeline_end_indices.append(0)
-
-    # Every note start is inserted into the timeline tempo points by the caller.
     list_values = {
         "DurationBeats": [row[1] for row in note_rows],
         "Pitch": [row[2] for row in note_rows],
         "Instrument": [row[3] for row in note_rows],
         "Volume": [row[5] for row in note_rows],
         "IsDrum": [row[6] for row in note_rows],
-        "TimelineSeconds": timeline_seconds,
-        "TimelineTempoBPM": timeline_tempo_bpm,
-        "TimelineEndIndices": timeline_end_indices,
+        "StartTempoBPM": [row[7] for row in note_rows],
+        "StartSeconds": [row[0] for row in note_rows],
+        "VoiceNoteIndices": voice_note_indices,
+        "VoiceStartIndices": voice_start_indices,
+        "VoiceEndIndices": voice_end_indices,
     }
     lists = {}
     stage_lists = {}
@@ -931,7 +977,7 @@ def _build_stage(note_rows, tempo_points):
 
 def build_sb3(midi, output_path, project_name="MIDI Project",
               sound_limit=DEFAULT_SOUND_LIMIT):
-    """Build an SB3 project using Stage lists and batched per-tick clone creation."""
+    """Build an SB3 project using a fixed pool of persistent voice clones."""
     if midi is None:
         raise SB3BuildError("MIDI parsing was skipped (polyphony limit reached)")
     if midi.format == 2:
@@ -956,9 +1002,8 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         notes, tick_to_seconds, NPS_WINDOW_SECONDS
     )
     original_note_count = len(notes)
-    # Scratch's Music extension has a hard 30-sound concurrency limit.
-    # Keep the requested rolling note-on cap, but never generate more
-    # simultaneous notes than the extension can actually play.
+    # The Music extension has a hard concurrency ceiling. Its note block waits
+    # for the note duration, while the audio release tail continues separately.
     polyphony_limit = min(sound_limit, MUSIC_CONCURRENCY_LIMIT)
     notes, removed_notes = _trim_polyphony(
         notes, sound_limit, midi.ticks_per_beat, tick_to_seconds,
@@ -969,6 +1014,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
     nps_window_maximum = _max_notes_in_window(
         notes, tick_to_seconds, NPS_WINDOW_SECONDS
     )
+
     rows = []
     duration_limited_notes = 0
     tempo_ticks = [tick for tick, _, _ in tempo_points]
@@ -980,8 +1026,8 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         tempo_index = max(0, bisect.bisect_right(tempo_ticks, note.start) - 1)
         start_bpm = tempo_bpms[tempo_index]
 
-        # Scratch Music captures the current tempo when the note starts.
-        # Express the MIDI wall-clock duration in beats at that BPM.
+        # Scratch Music samples the Stage tempo when the note block starts.
+        # Convert MIDI wall-clock duration to beats at that note's start BPM.
         requested_duration_beats = max(
             0.001, duration_seconds * start_bpm / 60.0
         )
@@ -989,10 +1035,8 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
             duration_limited_notes += 1
         duration_beats = min(requested_duration_beats, MAX_MUSIC_BEATS)
 
-        # Scratch Music has no MIDI velocity input. Approximate velocity
-        # together with CC7 and CC11 using the sprite's 0-100% volume.
-        # The MIDI-CI default mapping uses square-law CC7/CC11 response.
-        # Velocity stays linear because Scratch exposes no MIDI velocity input.
+        # Scratch Music has no MIDI velocity input. Approximate velocity,
+        # CC7 and CC11 using the target volume set on each independent voice.
         effective_volume = round(
             note.velocity * (note.volume ** 2) * (note.expression ** 2)
             * 100 / (127 ** 5),
@@ -1006,26 +1050,20 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
             int(note.start),
             effective_volume,
             int(note.channel == 9),
+            round(start_bpm, 6),
         ))
     rows.sort(key=lambda row: (row[0], row[4]))
 
-    # Add note-only ticks to the tempo map so the manager can schedule them.
-    timeline_tempo_points = list(tempo_points)
-    known_tempo_ticks = {tick for tick, _, _ in timeline_tempo_points}
-    for tick in sorted({row[4] for row in rows} - known_tempo_ticks):
-        tempo_index = max(
-            0, bisect.bisect_right(tempo_ticks, tick) - 1
-        )
-        timeline_tempo_points.append((
-            tick, tick_to_seconds(tick), tempo_bpms[tempo_index]
-        ))
-    timeline_tempo_points.sort(key=lambda item: item[0])
+    voice_queues = _assign_voice_queues(rows)
+    voice_pool_size = len(voice_queues)
 
     stage, stage_lists, stage_assets = _build_stage(
-        rows, timeline_tempo_points
+        rows, voice_queues
     )
     counter = [0]
-    worker, worker_assets = _build_worker_sprite(stage_lists, counter)
+    worker, worker_assets = _build_worker_sprite(
+        stage_lists, counter, voice_pool_size
+    )
 
     project = {
         "targets": [stage, worker],
@@ -1034,7 +1072,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         "meta": {
             "semver": "3.0.0",
             "vm": "0.2.0",
-            "agent": "midi-to-sb3 clone-list builder",
+            "agent": "midi-to-sb3 persistent voice pool builder",
         },
     }
 
@@ -1073,7 +1111,9 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         "original_nps_window_maximum": original_nps_window_maximum,
         "nps_window_maximum": nps_window_maximum,
         "nps_window_seconds": NPS_WINDOW_SECONDS,
-        "voices": maximum,
+        "voices": voice_pool_size,
+        "voice_pool_size": voice_pool_size,
+        "persistent_clones_created": voice_pool_size,
         "max_polyphony": maximum,
         "sound_limit": sound_limit,
         "polyphony_limit": polyphony_limit,
@@ -1081,7 +1121,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         "duration_limited_notes": duration_limited_notes,
         "warnings": warnings,
         "list_items": len(rows),
-        "tick_groups": sum(1 for end_index in stage_lists["TimelineEndIndices"][1] if end_index),
+        "tick_groups": len({row[4] for row in rows}),
     }
 
 
