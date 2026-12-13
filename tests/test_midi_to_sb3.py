@@ -168,12 +168,12 @@ class MidiBuilderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             output_path = os.path.join(temp_dir, "min_volume_override.sb3")
-            result = build_sb3(midi, output_path, min_volume=42.0)
+            result = build_sb3(midi, output_path, min_volume=42.5)
             with zipfile.ZipFile(output_path) as archive:
                 project = json.loads(archive.read("project.json"))
 
         volume_values = project["targets"][0]["lists"]["list_Volume"][1]
-        self.assertEqual(result["min_volume"], 42.0)
+        self.assertEqual(result["min_volume"], 42.5)
         self.assertEqual(result["volume_filtered_notes"], 1)
         self.assertEqual(result["notes"], 3)
         self.assertEqual(volume_values, [43.0, 43.6, 44.21])
