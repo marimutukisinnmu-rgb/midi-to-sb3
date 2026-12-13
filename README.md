@@ -21,6 +21,14 @@ Limit note density and polyphony:
 python sb3_builder.py input.mid output.sb3 --sound 170
 ```
 
+Add the colorful moving square characters and Pen trails from the reference project:
+
+```powershell
+python sb3_builder.py input.mid output-visual.sb3 -i
+```
+
+The optional `-i` (also `--image` or `--illustration`) mode adds the reference square-face costume at 80% size. One visible clone is created per persistent voice; each starts at a random stage position and direction, receives randomized costume and Pen colors, and draws a trail by moving 10 steps after each note and bouncing at the stage edges. The stage Pen layer is cleared at startup. This mode adds Scratch's built-in Pen extension. Without `-i`, the project remains audio-only and does not include Pen blocks or the Pen extension.
+
 `--sound` accepts values from 1 to 300. It limits both:
 - Note-on events in every trailing 0.5-second window.
 - Simultaneously sounding notes, subject to Scratch Music's lower hard limit.
