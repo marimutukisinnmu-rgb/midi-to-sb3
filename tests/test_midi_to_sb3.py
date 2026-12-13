@@ -353,53 +353,74 @@ class MidiBuilderTests(unittest.TestCase):
             {block["opcode"] for block in worker_blocks.values()},
         )
 
-    def test_worker_reads_note_columns_directly_without_copy_variables(self):
+    def test_worker_caches_note_data_and_music_wait_is_not_warped(self):
         midi = make_midi([[
             MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
             MIDIEvent(96, "note_off", channel=0, note=60, velocity=0),
         ]], midi_format=0)
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            output_path = os.path.join(temp_dir, "direct_list_reads.sb3")
+            output_path = os.path.join(temp_dir, "cached_note_data.sb3")
             build_sb3(midi, output_path)
             with zipfile.ZipFile(output_path) as archive:
                 project = json.loads(archive.read("project.json"))
 
         worker = project["targets"][1]
+        blocks = worker["blocks"]
         variable_names = {
             value[0] for value in worker["variables"].values()
         }
-        self.assertEqual(
-            variable_names,
-            {
-                "voiceSlot", "voiceCursor", "voiceStartIndex",
-                "voiceEndIndex", "noteIndex",
-            },
-        )
+        expected_variables = {
+            "voiceSlot", "voiceCursor", "voiceStartIndex", "voiceEndIndex",
+            "noteIndex", "noteDuration", "notePitch", "noteInstrument",
+            "noteVolume", "noteIsDrum", "noteTempo", "noteStartSeconds",
+        }
+        self.assertEqual(variable_names, expected_variables)
 
-        blocks = worker["blocks"]
         assigned_variables = {
             block["fields"]["VARIABLE"][0]
             for block in blocks.values()
             if block["opcode"] == "data_setvariableto"
         }
+        self.assertEqual(assigned_variables, expected_variables)
+
+        def procedure_warp(proccode):
+            for block in blocks.values():
+                if block["opcode"] != "procedures_definition":
+                    continue
+                prototype_id = block["inputs"]["custom_block"][1]
+                mutation = blocks[prototype_id]["mutation"]
+                if mutation["proccode"] == proccode:
+                    return mutation["warp"]
+            self.fail(f"Procedure not found: {proccode}")
+
+        # A timed Music block must not sit inside a warp procedure. Scratch's
+        # warp scheduler retries yielding blocks in a tight loop.
         self.assertEqual(
-            assigned_variables,
-            {
-                "voiceSlot", "voiceCursor", "voiceStartIndex",
-                "voiceEndIndex", "noteIndex",
-            },
+            procedure_warp("play current voice note"), "false"
+        )
+        # Pool creation is a short, non-timed operation and remains warp.
+        self.assertEqual(
+            procedure_warp("create persistent voice pool"), "true"
         )
 
-        directly_read_columns = {
-            block["fields"]["LIST"][0]
-            for block in blocks.values()
-            if block["opcode"] == "data_itemoflist"
-        }
-        self.assertTrue({
-            "DurationBeats", "Pitch", "Instrument", "Volume",
-            "IsDrum", "StartTempoBPM", "StartSeconds",
-        }.issubset(directly_read_columns))
+        # The waiting logic must use cached variables rather than a Stage-list
+        # reporter nested directly in the wait block's input.
+        wait_blocks = [
+            block for block in blocks.values()
+            if block["opcode"] == "control_wait"
+        ]
+        self.assertEqual(len(wait_blocks), 1)
+        wait_block = wait_blocks[0]
+        duration_id = wait_block["inputs"]["DURATION"][1]
+        duration_block = blocks[duration_id]
+        self.assertEqual(duration_block["opcode"], "operator_subtract")
+        start_reporter_id = duration_block["inputs"]["NUM1"][1]
+        start_reporter = blocks[start_reporter_id]
+        self.assertEqual(start_reporter["opcode"], "data_variable")
+        self.assertEqual(
+            start_reporter["fields"]["VARIABLE"][0], "noteStartSeconds"
+        )
 
     def test_voice_pool_is_empty_for_silent_midi(self):
         midi = make_midi([[
