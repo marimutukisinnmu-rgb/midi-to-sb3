@@ -66,6 +66,8 @@ python -m unittest discover -s tests -v
 
 ## References
 
+- [Reference Scratch project: Black MIDI player](https://scratch.mit.edu/projects/918600557/)
+
 - [MIDI 1.0 Control Change Messages](https://midi.org/midi-1-0-control-change-messages)
 - [Scratch VM Music extension](https://github.com/scratchfoundation/scratch-vm/blob/develop/src/extensions/scratch3_music/index.js)
 - [Standard MIDI Files](https://midi.org/standard-midi-files)
