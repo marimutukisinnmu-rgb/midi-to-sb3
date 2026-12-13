@@ -32,6 +32,7 @@ MAX_MUSIC_TEMPO = 500.0
 DEFAULT_MIDI_TEMPO = 500000
 DEFAULT_MIDI_BPM = 120.0
 DEFAULT_SOUND_LIMIT = 30
+MIN_EFFECTIVE_NOTE_VOLUME = 43.0
 MAX_MUSIC_BEATS = 100.0
 
 # The colorful square-face costume copied from the user's reference SB3.
@@ -321,6 +322,15 @@ def _note_priority(note, ticks_per_beat):
     )
     # Duration breaks equal-loudness ties in favor of sustained parts.
     return (effective_level, min(duration_beats, 8.0))
+
+
+def _effective_note_volume(note):
+    """Return the rounded per-note Scratch volume percentage."""
+    return round(
+        int(note.velocity) * int(note.volume) ** 2 * int(note.expression) ** 2
+        * 100 / (127 ** 5),
+        2,
+    )
 
 
 def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
@@ -1134,6 +1144,14 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         notes, tick_to_seconds, NPS_WINDOW_SECONDS
     )
     original_note_count = len(notes)
+    volume_filtered_notes = sum(
+        1 for note in notes
+        if _effective_note_volume(note) <= MIN_EFFECTIVE_NOTE_VOLUME
+    )
+    notes = [
+        note for note in notes
+        if _effective_note_volume(note) > MIN_EFFECTIVE_NOTE_VOLUME
+    ]
     tempo_ticks = [tick for tick, _, _ in tempo_points]
     tempo_bpms = [bpm for _, _, bpm in tempo_points]
     # The Music extension has a hard concurrency ceiling. Its note block waits
@@ -1145,12 +1163,13 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         )
         return tempo_bpms[tempo_index]
 
-    notes, removed_notes = _trim_polyphony(
+    notes, capacity_trimmed_notes = _trim_polyphony(
         notes, sound_limit, midi.ticks_per_beat, tick_to_seconds,
         nps_window_seconds=NPS_WINDOW_SECONDS,
         polyphony_limit=polyphony_limit,
         tick_to_bpm=tick_to_bpm,
     )
+    removed_notes = volume_filtered_notes + capacity_trimmed_notes
     maximum = _max_polyphony(notes)
     nps_window_maximum = _max_notes_in_window(
         notes, tick_to_seconds, NPS_WINDOW_SECONDS
@@ -1176,11 +1195,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
 
         # Scratch Music has no MIDI velocity input. Approximate velocity,
         # CC7 and CC11 using the target volume set on each independent voice.
-        effective_volume = round(
-            note.velocity * (note.volume ** 2) * (note.expression ** 2)
-            * 100 / (127 ** 5),
-            2,
-        )
+        effective_volume = _effective_note_volume(note)
         rows.append((
             start_seconds,
             duration_beats,
@@ -1247,6 +1262,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         "notes": len(notes),
         "original_notes": original_note_count,
         "removed_notes": removed_notes,
+        "volume_filtered_notes": volume_filtered_notes,
         "original_max_polyphony": original_maximum,
         "original_nps_window_maximum": original_nps_window_maximum,
         "nps_window_maximum": nps_window_maximum,
@@ -1345,7 +1361,11 @@ def main():
         print(f"Output: {result['output']}")
         print(f"Tracks: {result['tracks']}")
         print(f"Notes: {result['notes']} / {result['original_notes']}")
-        print(f"Removed notes: {result['removed_notes']}")
+        print(
+            f"Removed notes: {result['removed_notes']} "
+            f"(Vol <= {MIN_EFFECTIVE_NOTE_VOLUME:g}: "
+            f"{result['volume_filtered_notes']} by volume)"
+        )
         print(
             f"Max notes / {result['nps_window_seconds']:.1f}s: "
             f"{result['original_nps_window_maximum']} -> "
