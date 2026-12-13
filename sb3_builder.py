@@ -32,7 +32,7 @@ MAX_MUSIC_TEMPO = 500.0
 DEFAULT_MIDI_TEMPO = 500000
 DEFAULT_MIDI_BPM = 120.0
 DEFAULT_SOUND_LIMIT = 30
-MIN_EFFECTIVE_NOTE_VOLUME = 43.0
+DEFAULT_MIN_EFFECTIVE_NOTE_VOLUME = 43.0
 MAX_MUSIC_BEATS = 100.0
 
 # The colorful square-face costume copied from the user's reference SB3.
@@ -1118,7 +1118,8 @@ def _build_stage(note_rows, voice_queues):
 
 
 def build_sb3(midi, output_path, project_name="MIDI Project",
-              sound_limit=DEFAULT_SOUND_LIMIT, visual_mode=False):
+              sound_limit=DEFAULT_SOUND_LIMIT, visual_mode=False,
+              min_volume=DEFAULT_MIN_EFFECTIVE_NOTE_VOLUME):
     """Build an SB3 project using a fixed pool of persistent voice clones."""
     if midi is None:
         raise SB3BuildError("MIDI parsing was skipped (polyphony limit reached)")
@@ -1133,6 +1134,12 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
             f"--sound must be between 1 and {SCRATCH_MAX_CLONES}."
         )
     sound_limit = int(sound_limit)
+    try:
+        min_volume = float(min_volume)
+    except (TypeError, ValueError):
+        raise SB3BuildError("--min-volume must be a number between 0 and 100.")
+    if not 0 <= min_volume <= 100:
+        raise SB3BuildError("--min-volume must be between 0 and 100.")
 
     notes = _midi_notes(midi)
     notes.sort(key=lambda note: (note.start, note.end, note.channel, note.pitch))
@@ -1146,11 +1153,11 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
     original_note_count = len(notes)
     volume_filtered_notes = sum(
         1 for note in notes
-        if _effective_note_volume(note) <= MIN_EFFECTIVE_NOTE_VOLUME
+        if _effective_note_volume(note) <= min_volume
     )
     notes = [
         note for note in notes
-        if _effective_note_volume(note) > MIN_EFFECTIVE_NOTE_VOLUME
+        if _effective_note_volume(note) > min_volume
     ]
     tempo_ticks = [tick for tick, _, _ in tempo_points]
     tempo_bpms = [bpm for _, _, bpm in tempo_points]
@@ -1263,6 +1270,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         "original_notes": original_note_count,
         "removed_notes": removed_notes,
         "volume_filtered_notes": volume_filtered_notes,
+        "min_volume": min_volume,
         "original_max_polyphony": original_maximum,
         "original_nps_window_maximum": original_nps_window_maximum,
         "nps_window_maximum": nps_window_maximum,
@@ -1283,7 +1291,8 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
 
 
 def build_from_file(midi_path, output_path, project_name="MIDI Project",
-                    sound_limit=DEFAULT_SOUND_LIMIT, visual_mode=False):
+                    sound_limit=DEFAULT_SOUND_LIMIT, visual_mode=False,
+                    min_volume=DEFAULT_MIN_EFFECTIVE_NOTE_VOLUME):
     """Parse a MIDI file (including the clone-capacity pre-check) and build SB3."""
     from midi_parser import parse_midi
 
@@ -1296,7 +1305,8 @@ def build_from_file(midi_path, output_path, project_name="MIDI Project",
         )
     return build_sb3(
         midi, output_path, project_name=project_name,
-        sound_limit=sound_limit, visual_mode=visual_mode
+        sound_limit=sound_limit, visual_mode=visual_mode,
+        min_volume=min_volume
     )
 
 
@@ -1314,6 +1324,13 @@ def main():
         help="Add colorful moving note sprites and Pen drawing trails"
     )
     parser.add_argument(
+        "--min-volume", "--minvol", "-minvol",
+        dest="min_volume", type=float,
+        default=DEFAULT_MIN_EFFECTIVE_NOTE_VOLUME,
+        metavar="0-100",
+        help="Remove notes whose calculated Scratch Vol is at or below this value (default: 43)"
+    )
+    parser.add_argument(
         "--sound", type=int, default=DEFAULT_SOUND_LIMIT,
         metavar="1-300",
         help="Maximum note-ons per 0.5s and requested polyphony (default: 30)"
@@ -1322,6 +1339,8 @@ def main():
 
     if not 1 <= args.sound <= SCRATCH_MAX_CLONES:
         parser.error(f"--sound must be between 1 and {SCRATCH_MAX_CLONES}")
+    if not 0 <= args.min_volume <= 100:
+        parser.error("--min-volume must be between 0 and 100")
 
     input_path = args.input
     output_path = args.output
@@ -1355,7 +1374,7 @@ def main():
     try:
         result = build_from_file(
             input_path, output_path, sound_limit=args.sound,
-            visual_mode=args.image_mode
+            visual_mode=args.image_mode, min_volume=args.min_volume
         )
         print("[SUCCESS] SB3 generated")
         print(f"Output: {result['output']}")
@@ -1363,7 +1382,7 @@ def main():
         print(f"Notes: {result['notes']} / {result['original_notes']}")
         print(
             f"Removed notes: {result['removed_notes']} "
-            f"(Vol <= {MIN_EFFECTIVE_NOTE_VOLUME:g}: "
+            f"(Vol <= {result['min_volume']:g}: "
             f"{result['volume_filtered_notes']} by volume)"
         )
         print(
