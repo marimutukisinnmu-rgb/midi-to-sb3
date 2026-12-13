@@ -2,7 +2,7 @@
 
 Convert Standard MIDI Files to Scratch 3.0 projects using the built-in Music extension.
 
-The generated project stores note data in Stage lists and uses a hidden worker sprite to schedule notes by MIDI tick. Notes beginning at the same tick are spawned as a batch of clones.
+The generated project stores note data in Stage lists and uses a hidden worker sprite to create a persistent voice pool at startup. Each voice clone owns a preassigned queue of notes and is reused for the entire project; the clone count is bounded by the required simultaneous polyphony, not by the total note count.
 
 ## Requirements
 
@@ -50,9 +50,9 @@ Scratch's built-in Music extension currently defines:
 - MIDI note range 0–130.
 - Tempo range 20–500 BPM.
 
-The converter applies a conservative 30-note polyphony ceiling even when `--sound` is higher. `--sound` still controls the rolling 0.5-second note-on limit. Notes longer than 100 beats are shortened to 100 beats and reported in the build warnings.
+The converter applies a conservative 30-note polyphony ceiling even when `--sound` is higher. `--sound` still controls the rolling 0.5-second note-on limit. The persistent voice pool creates one clone per required voice (up to 30), and each clone processes its assigned notes sequentially. Notes longer than 100 beats are shortened to 100 beats and reported in the build warnings. A minimum 0.001-beat playback interval is accounted for during voice-capacity trimming.
 
-Scratch Music does not expose a MIDI velocity input, so velocity is approximated through the sprite's volume setting. CC7 and CC11 changes during a note that has already started are not followed in real time; the values at note-on are used. Instrument sounds are approximations using Scratch's 21 built-in instruments, not a full General MIDI sound bank.
+Scratch Music's note block waits for the requested note duration; the audio engine's release tail can continue after that wait finishes. The voice allocator follows the block wait duration, while the extension's own concurrency guard remains the final protection against release-tail overlap. Scratch Music does not expose a MIDI velocity input, so velocity is approximated through each voice clone's volume setting. CC7 and CC11 changes during a note that has already started are not followed in real time; the values at note-on are used. Instrument sounds are approximations using Scratch's 21 built-in instruments, not a full General MIDI sound bank.
 
 MIDI Format 2 (independent sequences) and SMPTE time division are not supported.
 
