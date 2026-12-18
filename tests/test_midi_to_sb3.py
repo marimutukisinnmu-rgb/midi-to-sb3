@@ -463,10 +463,56 @@ class MidiBuilderTests(unittest.TestCase):
             "control_start_as_clone",
             {block["opcode"] for block in worker_blocks.values()},
         )
-        self.assertIn(
+        self.assertNotIn(
             "control_delete_this_clone",
             {block["opcode"] for block in worker_blocks.values()},
         )
+        self.assertIn(
+            "looks_hide",
+            {block["opcode"] for block in worker_blocks.values()},
+        )
+
+
+    def test_each_midi_track_gets_its_own_persistent_sprite_and_voice_pool(self):
+        midi = make_midi([
+            [
+                MIDIEvent(0, "note_on", channel=0, note=60, velocity=100),
+                MIDIEvent(48, "note_off", channel=0, note=60, velocity=0),
+                MIDIEvent(48, "note_on", channel=0, note=64, velocity=100),
+                MIDIEvent(96, "note_off", channel=0, note=64, velocity=0),
+            ],
+            [
+                MIDIEvent(0, "note_on", channel=1, note=48, velocity=100),
+                MIDIEvent(96, "note_off", channel=1, note=48, velocity=0),
+            ],
+        ])
+        midi.tracks[0].name = "Melody"
+        midi.tracks[1].name = "Bass"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = os.path.join(temp_dir, "per_track_sprites.sb3")
+            result = build_sb3(midi, output_path)
+            with zipfile.ZipFile(output_path) as archive:
+                project = json.loads(archive.read("project.json"))
+
+        self.assertEqual(result["track_sprite_count"], 2)
+        self.assertEqual(result["track_voice_counts"], {
+            "Track 0": 1,
+            "Track 1": 1,
+        })
+        self.assertEqual([target["name"] for target in project["targets"]], [
+            "Stage", "Track 0 - Melody", "Track 1 - Bass"
+        ])
+        self.assertIn("list_VoiceNoteIndices", project["targets"][0]["lists"])
+        self.assertIn(
+            "list_Track1_VoiceNoteIndices",
+            project["targets"][0]["lists"],
+        )
+        for sprite in project["targets"][1:]:
+            opcodes = {block["opcode"] for block in sprite["blocks"].values()}
+            self.assertIn("control_start_as_clone", opcodes)
+            self.assertNotIn("control_delete_this_clone", opcodes)
+            self.assertIn("looks_hide", opcodes)
 
     def test_worker_caches_note_data_and_music_wait_is_not_warped(self):
         midi = make_midi([[
