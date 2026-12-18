@@ -1283,7 +1283,7 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
             "project.json",
             json.dumps(project, ensure_ascii=False, separators=(",", ":")),
         )
-        for name, data in {**stage_assets, **worker_assets}.items():
+        for name, data in stage_assets.items():
             archive.writestr(name, data)
 
     warnings = []
