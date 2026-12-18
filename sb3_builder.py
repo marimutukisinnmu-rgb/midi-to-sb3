@@ -52,6 +52,7 @@ class Note:
     instrument: int
     volume: int = DEFAULT_CHANNEL_VOLUME
     expression: int = DEFAULT_EXPRESSION
+    track_index: int = 0
 
 
 def _event_value(event, name, default=None):
@@ -87,7 +88,7 @@ def _notes_from_events(ordered_events):
     last_tick = 0
 
     def close_note(channel, pitch, note_data, end_tick):
-        start, velocity, program, volume, expression = note_data
+        start, velocity, program, volume, expression, track_index = note_data
         if end_tick <= start:
             return
         notes.append(Note(
@@ -99,6 +100,7 @@ def _notes_from_events(ordered_events):
             instrument=program + 1,
             volume=volume,
             expression=expression,
+            track_index=track_index,
         ))
 
     def release_sustained(channel, end_tick):
@@ -108,7 +110,7 @@ def _notes_from_events(ordered_events):
             while queue:
                 close_note(channel, pitch, queue.popleft(), end_tick)
 
-    for tick, _, _, event in ordered_events:
+    for tick, track_index, _, event in ordered_events:
         last_tick = max(last_tick, tick)
         event_type = _event_value(event, "type")
         channel = int(_event_value(event, "channel", 0) or 0)
@@ -165,7 +167,7 @@ def _notes_from_events(ordered_events):
             velocity = int(_event_value(event, "velocity", 0))
             active[(channel, pitch)].append(
                 (tick, velocity, programs[channel], volumes[channel],
-                 expressions[channel])
+                 expressions[channel], track_index)
             )
 
         elif event_type == "note_off":
@@ -411,7 +413,7 @@ def _trim_polyphony(notes, sound_limit, ticks_per_beat, tick_to_seconds,
     return trimmed, len(notes) - len(trimmed)
 
 
-def _assign_voice_queues(note_rows):
+def _assign_voice_queues(note_rows, max_voices=SCRATCH_MAX_CLONES):
     """Assign notes to the smallest possible set of non-overlapping voices."""
     voice_queues = []
     active = []
@@ -437,10 +439,10 @@ def _assign_voice_queues(note_rows):
         voice_queues[slot].append(note_index)
         heapq.heappush(active,(start_seconds + playback_seconds(row),slot))
 
-    if len(voice_queues) > MUSIC_CONCURRENCY_LIMIT:
+    if len(voice_queues) > max_voices:
         raise SB3BuildError(
-            "Persistent voice allocation exceeded Scratch Music's "
-            f"{MUSIC_CONCURRENCY_LIMIT}-voice limit."
+            "Persistent voice allocation exceeded the available clone budget "
+            f"of {max_voices}."
         )
     return voice_queues
 
@@ -529,7 +531,8 @@ def _link(blocks, previous_id, next_id):
 
 
 def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1,
-                         visual_mode=False):
+                         visual_mode=False, sprite_name="MIDI Track",
+                         reset_timer=True):
     """Build one manager sprite and a preallocated pool of persistent voices."""
     variable_names = [
         "voiceSlot", "voiceCursor", "voiceStartIndex", "voiceEndIndex",
@@ -568,7 +571,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1,
 
     sprite = {
         "isStage": False,
-        "name": "Persistent Voice Pool",
+        "name": sprite_name,
         "variables": variables,
         "lists": {},
         "broadcasts": {},
@@ -650,19 +653,21 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1,
     hide = _add_block(blocks, counter, "looks_hide", parent=set_tempo)
     blocks[set_tempo]["next"] = hide
     manager_tail = hide
-    if visual_mode:
+    if visual_mode and reset_timer:
         clear_pen = _add_block(
             blocks, counter, "pen_clear", parent=manager_tail
         )
         _link(blocks, manager_tail, clear_pen)
         manager_tail = clear_pen
-    reset_timer = _add_block(
-        blocks, counter, "sensing_resettimer", parent=manager_tail
-    )
-    _link(blocks, manager_tail, reset_timer)
+    if reset_timer:
+        timer_reset_block = _add_block(
+            blocks, counter, "sensing_resettimer", parent=manager_tail
+        )
+        _link(blocks, manager_tail, timer_reset_block)
+        manager_tail = timer_reset_block
 
-    init_voice_slot = add_variable_set(reset_timer, "voiceSlot", 1)
-    blocks[reset_timer]["next"] = init_voice_slot
+    init_voice_slot = add_variable_set(manager_tail, "voiceSlot", 1)
+    blocks[manager_tail]["next"] = init_voice_slot
     create_pool_call = add_procedure_call(
         init_voice_slot, "create persistent voice pool"
     )
@@ -945,10 +950,12 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1,
         _link(blocks, bounce_edge, change_color)
     blocks[repeat_notes]["inputs"]["SUBSTACK"] = [2, set_note_index]
 
-    delete_clone = _add_block(
-        blocks, counter, "control_delete_this_clone", parent=repeat_notes
+    # Keep each pre-created voice clone alive after its queue is exhausted.
+    # Every clone processes many notes sequentially; no per-note clone churn.
+    finish_clone = _add_block(
+        blocks, counter, "looks_hide", parent=repeat_notes
     )
-    blocks[repeat_notes]["next"] = delete_clone
+    blocks[repeat_notes]["next"] = finish_clone
 
     # Use a normal procedure: Music note blocks yield while their sound plays.
     # A warp procedure would busy-retry that timed block for up to 500 ms.
@@ -1050,7 +1057,7 @@ def _build_worker_sprite(stage_lists, counter, voice_count, layer_order=1,
     return sprite, {f"{asset_id}.svg": svg}
 
 
-def _build_stage(note_rows, voice_queues):
+def _build_stage(note_rows, voice_queues, list_prefix=""):
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" '
         'viewBox="0 0 1 1"><rect width="1" height="1" '
@@ -1082,7 +1089,7 @@ def _build_stage(note_rows, voice_queues):
     lists = {}
     stage_lists = {}
     for name, values in list_values.items():
-        list_id = f"list_{name}"
+        list_id = f"list_{list_prefix}{name}"
         lists[list_id] = [name, values]
         stage_lists[name] = (list_id, values)
 
@@ -1210,23 +1217,54 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
             effective_volume,
             int(note.channel == 9),
             start_bpm,
+            int(note.track_index),
         ))
     rows.sort(key=lambda row: (row[0], row[4]))
 
-    voice_queues = _assign_voice_queues(rows)
-    voice_pool_size = len(voice_queues)
+    # Keep the original MIDI track identity on every note row. Each MIDI
+    # track gets one manager sprite and its own persistent voice-clone pool.
+    rows_by_track = defaultdict(list)
+    for row in rows:
+        rows_by_track[int(row[8])].append(row)
 
-    stage, stage_lists, stage_assets = _build_stage(
-        rows, voice_queues
-    )
-    counter = [0]
-    worker, worker_assets = _build_worker_sprite(
-        stage_lists, counter, voice_pool_size,
-        visual_mode=visual_mode
-    )
+    stage, _, stage_assets = _build_stage([], [])
+    sprites = []
+    total_voice_count = 0
+    remaining_clone_budget = SCRATCH_MAX_CLONES - len(midi.tracks)
+    for track_index, track in enumerate(midi.tracks):
+        track_rows = rows_by_track.get(track_index, [])
+        track_queues = _assign_voice_queues(
+            track_rows, max_voices=max(0, remaining_clone_budget)
+        )
+        track_voice_count = len(track_queues)
+        total_voice_count += track_voice_count
+        remaining_clone_budget -= track_voice_count
 
+        prefix = "" if track_index == 0 else f"Track{track_index}_"
+        track_stage, track_stage_lists, track_assets = _build_stage(
+            track_rows, track_queues, list_prefix=prefix
+        )
+        stage["lists"].update(track_stage["lists"])
+        stage_assets.update(track_assets)
+
+        track_name = midi.tracks[track_index].name.strip()
+        sprite_name = f"Track {track_index}"
+        if track_name:
+            sprite_name += f" - {track_name}"
+        counter = [0]
+        sprite, sprite_assets = _build_worker_sprite(
+            track_stage_lists, counter, track_voice_count,
+            layer_order=track_index + 1,
+            visual_mode=visual_mode,
+            sprite_name=sprite_name,
+            reset_timer=(track_index == 0),
+        )
+        sprites.append(sprite)
+        stage_assets.update(sprite_assets)
+
+    voice_pool_size = total_voice_count
     project = {
-        "targets": [stage, worker],
+        "targets": [stage, *sprites],
         "monitors": [],
         "extensions": ["music", "pen"] if visual_mode else ["music"],
         "meta": {
@@ -1276,6 +1314,13 @@ def build_sb3(midi, output_path, project_name="MIDI Project",
         "voices": voice_pool_size,
         "voice_pool_size": voice_pool_size,
         "persistent_clones_created": voice_pool_size,
+        "track_sprite_count": len(midi.tracks),
+        "track_voice_counts": {
+            f"Track {index}": len(_assign_voice_queues(
+                rows_by_track.get(index, []), max_voices=SCRATCH_MAX_CLONES
+            ))
+            for index in range(len(midi.tracks))
+        },
         "max_polyphony": maximum,
         "sound_limit": sound_limit,
         "polyphony_limit": polyphony_limit,
